@@ -117,6 +117,54 @@ Line:
 {type: "line", x: int, y: int, x1: int, y1: int, size: int, color: string}
 ```
 
+Path:
+
+```js
+{
+	type: "path",
+	points: [[x, y], ...],      // World coordinates; an optional third value is pen pressure (0..1)
+	size: int,                  // Stroke width
+	color: string,              // Or a tinycolor / gradient object
+	layer: int,                 // Layer id (defaults to the first layer)
+	captype: string,            // Optional: "round" (default), "square" or "butt"
+	erase: boolean              // Optional: true for an eraser path
+}
+```
+
+Paths are used for freehand strokes, eraser strokes, pressure strokes and curves. They are drawn as connected points; a path with only one point is rendered as a dot. If any point has a pressure value, the stroke width follows the pressure at each point.
+
+Live paths
+==========
+
+Brush, eraser, pressure and curve tools stream the path being drawn through events. This lets a host application relay the stroke to a server and only finalize it once accepted:
+
+```js
+paint.addEventListener("startuserpath", function (event) {
+	// event.props is the new path object (see Path above)
+});
+
+paint.addEventListener("userpathpoint", function (event) {
+	// event.point is [x, y] or [x, y, pressure] in world coordinates
+	// event.removePathPoint() removes this point again
+});
+
+paint.addEventListener("enduserpath", function (event) {
+	// event.removePath(finalize, id) finishes the local user path.
+	// Pass finalize = true once the server accepted the stroke.
+	event.removePath(true, serverAssignedId);
+});
+```
+
+Remote live paths are drawn with:
+
+```js
+paint.addPath(id, props);          // Start a path with an id and path properties
+paint.addPathPoint(id, point);     // Append a point
+paint.finalizePath(id);            // Commit it to the public layer
+paint.removePath(id);              // Discard it
+paint.removePathPoint(id, point);  // Remove a single point
+```
+
 Controls
 ========
 
