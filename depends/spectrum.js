@@ -124,6 +124,27 @@
                     "<div class='sp-input-container sp-cf'>",
                         "<input class='sp-input' type='text' spellcheck='false'  />",
                     "</div>",
+                    "<div class='sp-color-sliders'>",
+                        "<div class='sp-color-model-switch'>",
+                            "<span class='sp-model-option sp-model-hsb sp-model-active'>HSB</span>",
+                            "<span class='sp-model-option sp-model-hsl'>HSL</span>",
+                        "</div>",
+                        "<div class='sp-color-slider-row'>",
+                            "<span class='sp-color-slider-label'>H</span>",
+                            "<input type='range' class='sp-color-slider sp-color-slider-h' min='0' max='360' step='1' />",
+                            "<span class='sp-color-slider-value sp-color-slider-h-value'></span>",
+                        "</div>",
+                        "<div class='sp-color-slider-row'>",
+                            "<span class='sp-color-slider-label'>S</span>",
+                            "<input type='range' class='sp-color-slider sp-color-slider-s' min='0' max='100' step='1' />",
+                            "<span class='sp-color-slider-value sp-color-slider-s-value'></span>",
+                        "</div>",
+                        "<div class='sp-color-slider-row'>",
+                            "<span class='sp-color-slider-label sp-color-bright-label'>B</span>",
+                            "<input type='range' class='sp-color-slider sp-color-slider-b' min='0' max='100' step='1' />",
+                            "<span class='sp-color-slider-value sp-color-slider-b-value'></span>",
+                        "</div>",
+                    "</div>",
                     "<div class='sp-initial sp-thumb sp-cf'></div>",
                     "<div class='sp-button-container sp-cf'>",
                         "<a class='sp-cancel' href='#'></a>",
@@ -229,6 +250,16 @@
             clearButton = container.find(".sp-clear"),
             chooseButton = container.find(".sp-choose"),
             toggleButton = container.find(".sp-palette-toggle"),
+            colorModelHsbOption = container.find(".sp-model-hsb"),
+            colorModelHslOption = container.find(".sp-model-hsl"),
+            colorHueInput = container.find(".sp-color-slider-h"),
+            colorSatInput = container.find(".sp-color-slider-s"),
+            colorBrightInput = container.find(".sp-color-slider-b"),
+            colorBrightLabel = container.find(".sp-color-bright-label"),
+            colorHueValue = container.find(".sp-color-slider-h-value"),
+            colorSatValue = container.find(".sp-color-slider-s-value"),
+            colorBrightValue = container.find(".sp-color-slider-b-value"),
+            colorModel = "hsb",
             isInput = boundElement.is("input"),
             isInputTypeColor = isInput && inputTypeColorSupport && boundElement.attr("type") === "color",
             shouldReplace = isInput && !flat,
@@ -242,6 +273,12 @@
             clickoutFiresChange = !opts.showButtons || opts.clickoutFiresChange,
             isEmpty = !initialColor,
             allowEmpty = opts.allowEmpty && !isInputTypeColor;
+
+        try {
+            if (window.localStorage && window.localStorage.getItem("paintjs-color-model") === "hsl") {
+                colorModel = "hsl";
+            }
+        } catch (e) {}
 
         function applyOptions() {
 
@@ -326,6 +363,20 @@
 
             // Prevent clicks from bubbling up to document.  This would cause it to be hidden.
             container.click(stopPropagation);
+
+            colorModelHsbOption.bind("click.spectrum", function (e) {
+                e.stopPropagation();
+                e.preventDefault();
+                setColorModel("hsb");
+            });
+            colorModelHslOption.bind("click.spectrum", function (e) {
+                e.stopPropagation();
+                e.preventDefault();
+                setColorModel("hsl");
+            });
+            colorHueInput.bind("input change", applyColorSliders);
+            colorSatInput.bind("input change", applyColorSliders);
+            colorBrightInput.bind("input change", applyColorSliders);
 
             // Handle user typed input
             textInput.change(setFromTextInput);
@@ -719,6 +770,101 @@
             boundElement.trigger('move.spectrum', [ get() ]);
         }
 
+        function hsvToHslRatios(h, s, v) {
+            var l = v * (1 - s / 2);
+            var sl = (l === 0 || l === 1) ? 0 : (v - l) / Math.min(l, 1 - l);
+            return { h: h, s: sl, l: l };
+        }
+
+        function hslToHsvRatios(h, s, l) {
+            var v = l + s * Math.min(l, 1 - l);
+            var sv = v === 0 ? 0 : 2 * (1 - l / v);
+            return { h: h, s: sv, v: v };
+        }
+
+        function setColorModel(model) {
+            model = model === "hsl" ? "hsl" : "hsb";
+            if (colorModel === model) return;
+            colorModel = model;
+            try {
+                if (window.localStorage) window.localStorage.setItem("paintjs-color-model", colorModel);
+            } catch (e) {}
+            updateColorSliders();
+        }
+
+        function applyColorSliders() {
+            var h = parseFloat(colorHueInput.val());
+            var s = parseFloat(colorSatInput.val()) / 100;
+            var b = parseFloat(colorBrightInput.val()) / 100;
+            if (isNaN(h) || isNaN(s) || isNaN(b)) return;
+
+            if (colorModel === "hsl") {
+                var hsv = hslToHsvRatios(h, s, b);
+                currentHue = h / 360;
+                currentSaturation = hsv.s;
+                currentValue = hsv.v;
+            } else {
+                currentHue = h / 360;
+                currentSaturation = s;
+                currentValue = b;
+            }
+
+            isEmpty = false;
+            move();
+        }
+
+        function updateColorSliders() {
+            if (!colorHueInput || !colorHueInput.length) return;
+
+            var hueDeg = currentHue * 360;
+            var hueValue, satValue, brightValue;
+
+            if (colorModel === "hsl") {
+                var hslValues = hsvToHslRatios(hueDeg, currentSaturation, currentValue);
+                hueValue = hslValues.h;
+                satValue = hslValues.s * 100;
+                brightValue = hslValues.l * 100;
+                colorBrightLabel.text("L");
+            } else {
+                hueValue = hueDeg;
+                satValue = currentSaturation * 100;
+                brightValue = currentValue * 100;
+                colorBrightLabel.text("B");
+            }
+
+            var hueRounded = Math.round(hueValue) % 360;
+            if (hueRounded < 0) hueRounded += 360;
+            var satRounded = Math.round(satValue);
+            var brightRounded = Math.round(brightValue);
+
+            colorHueInput.val(hueRounded);
+            colorSatInput.val(satRounded);
+            colorBrightInput.val(brightRounded);
+            colorHueValue.text(hueRounded);
+            colorSatValue.text(satRounded);
+            colorBrightValue.text(brightRounded);
+
+            colorModelHsbOption.toggleClass("sp-model-active", colorModel === "hsb");
+            colorModelHslOption.toggleClass("sp-model-active", colorModel === "hsl");
+
+            colorHueInput.css("background", "linear-gradient(to right, #ff0000 0%, #ffff00 17%, #00ff00 33%, #00ffff 50%, #0000ff 67%, #ff00ff 83%, #ff0000 100%)");
+
+            if (colorModel === "hsl") {
+                var hsl = hsvToHslRatios(hueDeg, currentSaturation, currentValue);
+                var satLeft = tinycolor({ h: hsl.h, s: 0, l: hsl.l }).toHexString();
+                var satRight = tinycolor({ h: hsl.h, s: 1, l: hsl.l }).toHexString();
+                var lightMid = tinycolor({ h: hsl.h, s: hsl.s, l: 0.5 }).toHexString();
+                colorSatInput.css("background", "linear-gradient(to right, " + satLeft + ", " + satRight + ")");
+                colorBrightInput.css("background", "linear-gradient(to right, #000000 0%, " + lightMid + " 50%, #ffffff 100%)");
+            } else {
+                var satLeft = tinycolor({ h: hueDeg, s: 0, v: currentValue }).toHexString();
+                var satRight = tinycolor({ h: hueDeg, s: 1, v: currentValue }).toHexString();
+                var brightRight = tinycolor({ h: hueDeg, s: currentSaturation, v: 1 }).toHexString();
+                colorSatInput.css("background", "linear-gradient(to right, " + satLeft + ", " + satRight + ")");
+                colorBrightInput.css("background", "linear-gradient(to right, #000000, " + brightRight + ")");
+            }
+        }
+
         function updateUI() {
 
             textInput.removeClass("sp-validation-error");
@@ -793,6 +939,7 @@
             }
 
             drawInitial();
+            updateColorSliders();
         }
 
         function updateHelperLocations() {
