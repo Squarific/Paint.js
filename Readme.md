@@ -84,9 +84,9 @@ paint.changeToolSize(size);
 ```
 
 These functions allow you to change the tool, color and size.
-Tool can be one of the following: "grab", "line", "brush" or "block"*
+Tool can be one of the following: "grab", "line", "brush", "curve", "pressure", "eraser", "blend", "spray", "fill", "text", "picker", "zoom", "select" or a stamp tool.
 
-*Block not yet implemented
+Right-clicking the canvas with any tool picks the color under the cursor (drag while holding right-click to keep sampling). Alt+right-drag changes the brush size, and right-click finishes an in-progress curve.
 
 ```js
 paint.clear();

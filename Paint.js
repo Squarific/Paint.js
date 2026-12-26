@@ -3246,6 +3246,11 @@ Paint.prototype.drawDrawing = function drawDrawing (layer, drawing) {
 	target.redrawOnce();
 };
 
+Paint.prototype.pickColorFromEvent = function pickColorFromEvent (event) {
+	var targetCoords = this.getCoords(event);
+	this.setColor(this.getColorAt(targetCoords).setAlpha(this.current_color.getAlpha()));
+};
+
 // User interaction on the canvas
 Paint.prototype.exectool = function exectool (event) {
 	// Don't do the default stuff
@@ -3291,6 +3296,27 @@ Paint.prototype.exectool = function exectool (event) {
 		}
 		if (event.button === 2) {
 			this.rightClick = false;
+		}
+	}
+
+	// Right click picks the color under the cursor without changing tools.
+	// Alt+right-drag keeps its existing brush size behavior, and right click
+	// still finishes an in-progress curve.
+	if (event && typeof event === "object") {
+		var curveInProgress = this.current_tool === "curve" && this.curvePoints && this.curvePoints.length;
+		if (!curveInProgress && event.type === "mousedown" && event.button === 2 && !event.altKey) {
+			this.rightPicking = true;
+			this.pickColorFromEvent(event);
+			return;
+		}
+		if (this.rightPicking && (event.type === "mousemove" || event.type === "mouseleave" || (event.type === "mouseup" && event.button === 2))) {
+			if (event.type === "mousemove") this.pickColorFromEvent(event);
+			if (event.type === "mouseleave") {
+				this.leftClick = false;
+				this.rightClick = false;
+			}
+			if (event.type !== "mousemove") delete this.rightPicking;
+			return;
 		}
 	}
 
