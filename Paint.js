@@ -690,9 +690,13 @@ Paint.prototype.addCoordDom = function addCoordDom (container) {
 	this.coordDiv = container.appendChild(document.createElement("div"));
 	this.coordDiv.className = "mouse-coords";
 
-	this.coordDiv.appendChild(document.createTextNode("x:"));
+	var xLabel = this.coordDiv.appendChild(document.createElement("span"));
+	xLabel.className = "coord-label";
+	xLabel.textContent = "x:";
 	var xInput = this.coordDiv.appendChild(document.createElement("input"));
-	this.coordDiv.appendChild(document.createTextNode("y:"));
+	var yLabel = this.coordDiv.appendChild(document.createElement("span"));
+	yLabel.className = "coord-label";
+	yLabel.textContent = "y:";
 	var yInput = this.coordDiv.appendChild(document.createElement("input"));
 
 	xInput.type = "number";

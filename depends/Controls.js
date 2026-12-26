@@ -51,6 +51,8 @@ Controls.prototype.constructors = {};
 Controls.prototype.constructors.button = function createButton (control) {
 	var input = document.createElement("div");
 	input.className = (control.classAppend || "") + "control-button";
+	if (control.name)
+		input.setAttribute("data-control-name", control.name);
 
 	if (control.value)
 		input.value = control.value;
@@ -85,6 +87,8 @@ Controls.prototype.constructors.button = function createButton (control) {
 Controls.prototype.constructors.integer = function createIntegerInput (control) {
 	var container = document.createElement("div");
 	container.className = (control.classAppend || "") + "control-integer";
+	if (control.name)
+		container.setAttribute("data-control-name", control.name);
 
 	// Create the actual input field
 	var input = document.createElement("input");
@@ -155,6 +159,8 @@ Controls.prototype.constructors.text = function createTextInput (control) {
 	input.type = "text";
 	input.value = control.value;
 	input.className = (control.classAppend || "") + "control-text-input";
+	if (control.name)
+		input.setAttribute("data-control-name", control.name);
 
 	if (control.text)
 		input.placeholder = control.text;
@@ -188,6 +194,8 @@ Controls.prototype.constructors.color = function createColorInput (control) {
 	input.type = "text";
 	input.value = control.value;
 	input.className = (control.classAppend || "") + "control-color-input";
+	if (control.name)
+		input.setAttribute("data-control-name", control.name);
 
 	if (control.data)
 		for (var datakey in control.data)
