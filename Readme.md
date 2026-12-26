@@ -34,6 +34,16 @@ var container = document.getElementById("container");
 var paint = new Paint(container);
 ```
 
+Settings can be passed as the second argument:
+
+```js
+var paint = new Paint(container, {
+	maxSize: 100,                          // Maximum tool size
+	maxLineLength: 200,
+	brushSizeInput: "number"               // "slider" (default) or "number"
+});
+```
+
 Now you can bind to events:
 
 ```js
