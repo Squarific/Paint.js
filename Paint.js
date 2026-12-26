@@ -96,6 +96,10 @@ Paint.prototype.redrawAll = function redrawAll () {
 	this.redrawFrames();
 };
 
+Paint.prototype.setCaptype = function setCaptype (value) {
+    this.captype= value;
+};
+
 Paint.prototype.setHorizontalMirror = function setHorizontalMirror (value) {
 	this.scale[0] = value ? -1 : 1;
 	this.redrawAll();
@@ -361,7 +365,9 @@ Paint.prototype.resize = function resize () {
 
 Paint.prototype.keypress = function keypress (event) {
 	var key = event.keyCode || event.which;
-
+	if(this.brushing){
+		return;
+	}
 	if (event.target == document.body) {
 
 		if (key == 99) {
@@ -408,6 +414,10 @@ Paint.prototype.keypress = function keypress (event) {
 Paint.prototype.keydown = function keydown (event) {
 	var key = event.keyCode || event.which;
 
+	if(this.brushing){
+		return;
+	}
+
 	if (event.target == document.body) {
 		this.keyMap[key] = true;		
 		
@@ -425,7 +435,7 @@ Paint.prototype.keydown = function keydown (event) {
 			this.setVerticalMirror(false);
 		}
 
-		if (this.current_tool !== "grab" || this.previous_tool == undefined && key == 32) {
+		if ((this.current_tool !== "grab" || this.previous_tool == undefined) && key == 32) {
 			this.previous_tool = this.current_tool;
 			this.changeTool("grab");
 		}
@@ -445,7 +455,9 @@ Paint.prototype.keydown = function keydown (event) {
 
 Paint.prototype.keyup = function keyup (event) {
 	var key = event.keyCode || event.which;
-
+	if(this.brushing){
+		return;
+	}
 	if (event.target == document.body) {
 		this.keyMap[key] = null;
 		
@@ -582,7 +594,14 @@ Paint.prototype.drawPathTiledCanvas = function drawPathTiledCanvas (path, ctx, t
 	ctx.lineWidth = path.size; // Might not be necessary
 
 	ctx.lineJoin = "round";
-	ctx.lineCap = "round";
+    //apply cap type
+    if (path.captype == "square") {
+        ctx.lineCap= "square";
+    } else if (path.captype == "butt"){
+        ctx.lineCap= "butt";
+    } else {
+        ctx.lineCap = "round";
+    }
 
 	ctx.stroke();
 	tiledCanvas.drawingRegion(minX, minY, maxX, maxY, path.size);
@@ -641,7 +660,14 @@ Paint.prototype.drawPath = function drawPath (path, ctx, tiledCanvas) {
 	ctx.lineWidth = path.size * this.public.zoom;
 
 	ctx.lineJoin = "round";
-	ctx.lineCap = "round";
+    //apply cap type
+    if (path.captype == "square") {
+        ctx.lineCap= "square";
+    } else if (path.captype == "butt"){
+        ctx.lineCap= "butt";
+    } else {
+        ctx.lineCap = "round";
+    }
 
 	ctx.stroke();
 };
@@ -797,9 +823,10 @@ Paint.prototype.addUserDrawing = function addUserDrawing (drawing) {
 };
 
 // Functions for the current user path (user path = path we are drawing)
-Paint.prototype.addUserPath = function addUserPath () {
+Paint.prototype.addUserPath = function addUserPath (captype) {
 	this.localUserPaths.push({
 		type: "path",
+        captype: captype,
 		color: this.current_color,
 		size: this.current_size
 	});
@@ -1461,7 +1488,7 @@ Paint.prototype.tools = {
 
 		if (event.type == "mousedown" || event.type == "touchstart") {
 			paint.brushing = true;
-			paint.addUserPath();
+            paint.addUserPath(paint.captype);
 			paint.addUserPathPoint([Math.round((paint.local.leftTopX + (scaledCoords[0] / paint.local.zoom)) * paint.PATH_PRECISION) / paint.PATH_PRECISION,
 			                        Math.round((paint.local.leftTopY + (scaledCoords[1] / paint.local.zoom)) * paint.PATH_PRECISION) / paint.PATH_PRECISION]);
 
@@ -1736,9 +1763,7 @@ Paint.prototype.tools = {
 			}
 
 			var angleDeg = Math.atan2(p2.y - p1.y, p2.x - p1.x) * 180 / Math.PI;
-			console.log(angleDeg, paint.anglething);
 			angleDeg = angleDeg - paint.anglething;
-			console.log("new angle",angleDeg);
 			
 			paint.setRotation(angleDeg * paint.scale[0] * paint.scale[1]);
 
