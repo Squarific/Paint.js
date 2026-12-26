@@ -1983,6 +1983,7 @@ Paint.prototype.startMovePlacement = function startMovePlacement (from, to, mode
 	};
 	this.effectsCanvas.style.cursor = "move";
 	this.drawMovePlacementPreview();
+	this.dispatchEvent({ type: "cursorstatechange" });
 	return true;
 };
 
@@ -2060,6 +2061,7 @@ Paint.prototype.finishMovePlacement = function finishMovePlacement (event) {
 	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
 	this.effectsCanvas.style.cursor = "cell";
 	this.addUserDrawing(drawing);
+	this.dispatchEvent({ type: "cursorstatechange" });
 };
 
 Paint.prototype.cancelMovePlacement = function cancelMovePlacement () {
@@ -2067,6 +2069,7 @@ Paint.prototype.cancelMovePlacement = function cancelMovePlacement () {
 	this.movePlacement = null;
 	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
 	this.effectsCanvas.style.cursor = "cell";
+	this.dispatchEvent({ type: "cursorstatechange" });
 };
 
 Paint.prototype.drawMoveDrawing = function drawMoveDrawing (context, drawing, tiledCanvas) {
@@ -2236,6 +2239,7 @@ Paint.prototype.startImagePlacement = function startImagePlacement (dataUrl, sou
 	};
 	this.effectsCanvas.style.cursor = "crosshair";
 	this.drawImagePlacementPreview();
+	this.dispatchEvent({ type: "cursorstatechange" });
 	return true;
 };
 
@@ -2370,6 +2374,7 @@ Paint.prototype.finishImagePlacement = function finishImagePlacement () {
 	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
 	this.effectsCanvas.style.cursor = "";
 	this.addUserDrawing(drawing);
+	this.dispatchEvent({ type: "cursorstatechange" });
 };
 
 Paint.prototype.cancelImagePlacement = function cancelImagePlacement () {
@@ -2377,6 +2382,7 @@ Paint.prototype.cancelImagePlacement = function cancelImagePlacement () {
 	this.imagePlacement = null;
 	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
 	this.effectsCanvas.style.cursor = "";
+	this.dispatchEvent({ type: "cursorstatechange" });
 };
 
 Paint.prototype.drawImageDrawing = function drawImageDrawing (context, drawing, tiledCanvas) {
@@ -2968,6 +2974,24 @@ Paint.prototype.exectool = function exectool (event) {
 		document.activeElement.blur();
 };
 
+Paint.prototype.getCursorTool = function getCursorTool () {
+	if (this.imagePlacement) return "importimage";
+	if (this.movePlacement) return this.movePlacement.mode === "copy" ? "copy" : "move";
+	return this.current_tool;
+};
+
+Paint.prototype.getCursorState = function getCursorState () {
+	var color = this.current_color;
+	if (color && color.type === "gradient") {
+		color = color[0] ? color[0].color : "#000000";
+	}
+	return {
+		tool: this.getCursorTool(),
+		size: this.current_size,
+		color: color && typeof color.toRgbString === "function" ? color.toRgbString() : "#000000"
+	};
+};
+
 Paint.prototype.changeTool = function changeTool (tool) {
 	if (this.movePlacement) this.cancelMovePlacement();
 	if (this.imagePlacement) this.cancelImagePlacement();
@@ -2981,12 +3005,14 @@ Paint.prototype.changeTool = function changeTool (tool) {
 
 	this.controls.byName[tool].input.classList.add("paint-selected-tool");
 	this.exectool("setup");
+	this.dispatchEvent({ type: "cursorstatechange" });
 };
 
 Paint.prototype._changeColor = function _changeColor (color) {
 	this.current_color = tinycolor(color);
 	this.currentColorMode = "color";
 	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
+	this.dispatchEvent({ type: "cursorstatechange" });
 };
 
 // Change gradient coming from the gradientcreator
@@ -2994,6 +3020,7 @@ Paint.prototype._changeGradient = function _changeGradient (event) {
 	this.current_color = event.stops;
 	this.current_color.type = "gradient";
 	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
+	this.dispatchEvent({ type: "cursorstatechange" });
 };
 
 Paint.prototype.changeToolSize = function changeToolSize (size, setinput) {
@@ -3018,6 +3045,7 @@ Paint.prototype.changeToolSize = function changeToolSize (size, setinput) {
 		context.fillStyle = this.current_color.toRgbString();
 		context.fill();
 	}
+	this.dispatchEvent({ type: "cursorstatechange" });
 };
 
 Paint.prototype.setColor = function setColor (color) {
