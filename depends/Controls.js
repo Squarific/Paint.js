@@ -48,6 +48,13 @@ Controls.prototype.createControl = function createControl (control) {
 //}
 Controls.prototype.constructors = {};
 
+Controls.prototype.defaultColorPalette = [
+	["#000000", "#555555", "#aaaaaa", "#ffffff"],
+	["#ff0000", "#ff7f00", "#ffff00", "#00ff00", "#00ffff", "#0000ff", "#7f00ff", "#ff00ff"],
+	["#7f0000", "#7f3f00", "#7f7f00", "#007f00", "#007f7f", "#00007f", "#3f007f", "#7f007f"],
+	["#ff9999", "#ffcc99", "#ffff99", "#99ff99", "#99ffff", "#9999ff", "#cc99ff", "#ff99ff"]
+];
+
 Controls.prototype.constructors.button = function createButton (control) {
 	var input = document.createElement("div");
 	input.className = (control.classAppend || "") + "control-button";
@@ -211,6 +218,7 @@ Controls.prototype.constructors.color = function createColorInput (control) {
 				showInitial: true,
 				preferredFormat: "rgb",
 				showPalette: true,
+				palette: control.palette || Controls.prototype.defaultColorPalette,
 				maxSelectionSize: 32,
 				clickoutFiresChange: true,
 				localStorageKey: "paintjs-palette",
