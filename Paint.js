@@ -97,6 +97,7 @@ Paint.prototype.defaultShortcuts = [
 	{ id: "fill", label: "Fill tool", key: 70 },
 	{ id: "grab", label: "Grab tool", key: 71 },
 	{ id: "line", label: "Line tool", key: 76 },
+	{ id: "curve", label: "Curve tool", key: 85 },
 	{ id: "picker", label: "Picker tool", key: 80 },
 	{ id: "text", label: "Text tool", key: 84 },
 	{ id: "zoom", label: "Zoom tool", key: 90 },
@@ -506,6 +507,12 @@ Paint.prototype.addCanvas = function addCanvas (container) {
 	effectC.addEventListener("touchstart", this.exectool.bind(this));
 	effectC.addEventListener("touchmove", this.exectool.bind(this));
 	effectC.addEventListener("touchend", this.exectool.bind(this));
+	effectC.addEventListener("dblclick", function (event) {
+		if (this.current_tool !== "curve" || !this.curvePoints || !this.curvePoints.length) return;
+		event.preventDefault();
+		if (this.curvePoints.length >= 2) this.finishCurveTool();
+		else this.cancelCurveTool();
+	}.bind(this));
 
 	effectC.addEventListener("pointerdown", this.observePointerPressure.bind(this));
 	effectC.addEventListener("pointermove", this.observePointerPressure.bind(this));
@@ -727,7 +734,7 @@ Paint.prototype.forEachTiledCanvas = function forEachTiledCanvas (callback) {
 };
 
 Paint.prototype.isDrawingTool = function isDrawingTool (tool) {
-	return tool === "brush" || tool === "pressure" || tool === "eraser" || tool === "fill" || tool === "line" || tool === "block" || tool === "text";
+	return tool === "brush" || tool === "pressure" || tool === "eraser" || tool === "fill" || tool === "line" || tool === "curve" || tool === "block" || tool === "text";
 };
 
 Paint.prototype.addCoordDom = function addCoordDom (container) {
@@ -828,6 +835,7 @@ Paint.prototype.newCanvasOnTop = function newCanvasOnTop (name) {
 Paint.prototype.clear = function clear () {
 	if (this.movePlacement) this.cancelMovePlacement();
 	if (this.imagePlacement) this.cancelImagePlacement();
+	if (this.curvePoints) this.cancelCurveTool();
 	for (var k = 0; k < this.layerOrder.length; k++) {
 		var state = this.layerStates[this.layerOrder[k]];
 		if (!state) continue;
@@ -968,6 +976,25 @@ Paint.prototype.keydown = function keydown (event) {
 	if (event.target == document.body) {
 		this.keyMap[key] = true;		
 		
+		if (this.current_tool === "curve" && this.curvePoints && this.curvePoints.length) {
+			if (key == 27) {
+				this.cancelCurveTool();
+				event.preventDefault();
+				return;
+			}
+			if (key == 13) {
+				if (this.curvePoints.length >= 2) this.finishCurveTool();
+				else this.cancelCurveTool();
+				event.preventDefault();
+				return;
+			}
+			if (key == 8) {
+				this.removeLastCurvePoint();
+				event.preventDefault();
+				return;
+			}
+		}
+
 		if ( event.ctrlKey && (key == 32 || this.keyMap[32])) {
 			if(this.current_tool !== "zoom") {
 				this.previous_tool = this.current_tool;
@@ -3245,6 +3272,13 @@ Paint.prototype.createControlArray = function createControlArray () {
 		value: "line",
 		action: this.changeTool.bind(this)
 	}, {
+		name: "curve",
+		type: "button",
+		image: "images/icons/curve.png",
+		title: "Change tool to curve (click points, double-click or Enter to finish)",
+		value: "curve",
+		action: this.changeTool.bind(this)
+	}, {
 		name: "brush",
 		type: "button",
 		image: "images/icons/brush.png",
@@ -3503,6 +3537,150 @@ Paint.prototype.rgbToHex = function rgbToHex (r, g, b) {
 
 Paint.prototype.tempPixelCtx = document.createElement("canvas").getContext("2d");
 
+Paint.prototype.getCurveWorldPoint = function getCurveWorldPoint (scaledCoords) {
+	return [
+		Math.round((this.local.leftTopX + (scaledCoords[0] / this.local.zoom)) * this.PATH_PRECISION) / this.PATH_PRECISION,
+		Math.round((this.local.leftTopY + (scaledCoords[1] / this.local.zoom)) * this.PATH_PRECISION) / this.PATH_PRECISION
+	];
+};
+
+// Samples a smooth Catmull-Rom spline through the anchor points into plain path points.
+Paint.prototype.sampleCurveThroughPoints = function sampleCurveThroughPoints (points) {
+	if (!points || points.length < 2) return points ? points.slice() : [];
+
+	var sampled = [];
+	var precision = this.PATH_PRECISION;
+
+	function addSample (x, y) {
+		var roundedX = Math.round(x * precision) / precision;
+		var roundedY = Math.round(y * precision) / precision;
+		var last = sampled[sampled.length - 1];
+		if (last && Math.abs(last[0] - roundedX) < 0.0001 && Math.abs(last[1] - roundedY) < 0.0001) return;
+		sampled.push([roundedX, roundedY]);
+	}
+
+	var stepSize = Math.max(2, 12 / Math.max(0.1, this.local.zoom));
+
+	for (var i = 0; i < points.length - 1; i++) {
+		var p0 = i === 0 ? points[0] : points[i - 1];
+		var p1 = points[i];
+		var p2 = points[i + 1];
+		var p3 = i + 2 < points.length ? points[i + 2] : points[points.length - 1];
+		var dx = p2[0] - p1[0];
+		var dy = p2[1] - p1[1];
+		var distance = Math.sqrt(dx * dx + dy * dy);
+		var steps = Math.max(4, Math.min(48, Math.ceil(distance / stepSize) + 2));
+
+		for (var step = 0; step < steps; step++) {
+			var t = step / steps;
+			var t2 = t * t;
+			var t3 = t2 * t;
+			var x = 0.5 * ((2 * p1[0]) + (-p0[0] + p2[0]) * t + (2 * p0[0] - 5 * p1[0] + 4 * p2[0] - p3[0]) * t2 + (-p0[0] + 3 * p1[0] - 3 * p2[0] + p3[0]) * t3);
+			var y = 0.5 * ((2 * p1[1]) + (-p0[1] + p2[1]) * t + (2 * p0[1] - 5 * p1[1] + 4 * p2[1] - p3[1]) * t2 + (-p0[1] + 3 * p1[1] - 3 * p2[1] + p3[1]) * t3);
+			addSample(x, y);
+		}
+	}
+
+	addSample(points[points.length - 1][0], points[points.length - 1][1]);
+	return sampled;
+};
+
+Paint.prototype.getCurvePreviewColor = function getCurvePreviewColor () {
+	var color = this.current_color;
+	if (color && color.type === "gradient") return color[0] ? color[0].color.toRgbString() : "#000000";
+	return color && typeof color.toRgbString === "function" ? color.toRgbString() : "#000000";
+};
+
+Paint.prototype.drawCurvePreview = function drawCurvePreview (cursorPoint) {
+	var ctx = this.effectsCanvasCtx;
+	ctx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
+	if (!this.curvePoints || !this.curvePoints.length) return;
+
+	var previewPoints = this.curvePoints.slice();
+	if (cursorPoint) previewPoints.push(cursorPoint);
+
+	if (previewPoints.length >= 2) {
+		var sampled = this.sampleCurveThroughPoints(previewPoints);
+		ctx.save();
+		ctx.beginPath();
+		for (var k = 0; k < sampled.length; k++) {
+			var x = (sampled[k][0] - this.local.leftTopX) * this.local.zoom;
+			var y = (sampled[k][1] - this.local.leftTopY) * this.local.zoom;
+			if (k === 0) ctx.moveTo(x, y);
+			else ctx.lineTo(x, y);
+		}
+		ctx.strokeStyle = this.getCurvePreviewColor();
+		ctx.lineWidth = this.current_size * this.local.zoom;
+		ctx.lineJoin = "round";
+		if (this.captype == "square") {
+			ctx.lineCap = "square";
+		} else if (this.captype == "butt") {
+			ctx.lineCap = "butt";
+		} else {
+			ctx.lineCap = "round";
+		}
+		ctx.stroke();
+		ctx.restore();
+	}
+
+	var markerRadius = Math.max(3, Math.min(6, (this.current_size * this.local.zoom) / 2 + 2));
+	ctx.save();
+	for (var pk = 0; pk < this.curvePoints.length; pk++) {
+		var markerX = (this.curvePoints[pk][0] - this.local.leftTopX) * this.local.zoom;
+		var markerY = (this.curvePoints[pk][1] - this.local.leftTopY) * this.local.zoom;
+		ctx.beginPath();
+		ctx.arc(markerX, markerY, markerRadius, 0, 2 * Math.PI, false);
+		ctx.fillStyle = "#ffffff";
+		ctx.fill();
+		ctx.lineWidth = 2;
+		ctx.strokeStyle = "rgba(0, 0, 0, 0.65)";
+		ctx.stroke();
+	}
+	ctx.restore();
+};
+
+Paint.prototype.cancelCurveTool = function cancelCurveTool () {
+	delete this.curvePoints;
+	delete this.curveTouchTime;
+	delete this.curveTouchScreen;
+	if (this.effectsCanvasCtx) {
+		this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
+	}
+};
+
+Paint.prototype.removeLastCurvePoint = function removeLastCurvePoint () {
+	if (!this.curvePoints || !this.curvePoints.length) return;
+	this.curvePoints.pop();
+	if (!this.curvePoints.length) this.cancelCurveTool();
+	else this.drawCurvePreview(null);
+};
+
+Paint.prototype.finishCurveTool = function finishCurveTool () {
+	if (!this.curvePoints || this.curvePoints.length < 2) {
+		this.cancelCurveTool();
+		return false;
+	}
+	if (!this.isActiveLayerVisible()) {
+		this.cancelCurveTool();
+		return false;
+	}
+
+	var sampled = this.sampleCurveThroughPoints(this.curvePoints);
+	delete this.curvePoints;
+	delete this.curveTouchTime;
+	delete this.curveTouchScreen;
+	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
+
+	if (!sampled.length) return false;
+
+	this.addUserPath(this.captype, false);
+	for (var k = 0; k < sampled.length; k++) {
+		this.addUserPathPoint(sampled[k]);
+	}
+	this.endUserPath();
+	return true;
+};
+
 // Tools, called on events
 Paint.prototype.tools = {
 	zoom: function zoom (paint, event) {
@@ -3723,6 +3901,67 @@ Paint.prototype.tools = {
 				context.lineCap = "round";
 			}
 			context.stroke();
+		}
+	},
+	curve: function curve (paint, event) {
+		if (event == "remove") {
+			paint.cancelCurveTool();
+			paint.effectsCanvas.style.cursor = "";
+			return;
+		}
+		if (event == "setup") {
+			paint.effectsCanvas.style.cursor = "crosshair";
+			return;
+		}
+		if (!event || typeof event !== "object") return;
+
+		var targetCoords = paint.getCoords(event);
+		var scaledCoords = paint.scaledCoords(targetCoords, event);
+		var worldPoint = paint.getCurveWorldPoint(scaledCoords);
+
+		if (event.type === "mousedown" || event.type === "touchstart") {
+			if (event.type === "mousedown" && event.button === 2) {
+				if (paint.curvePoints && paint.curvePoints.length >= 2) paint.finishCurveTool();
+				else paint.cancelCurveTool();
+				return;
+			}
+			if (event.type === "mousedown" && event.button !== 0) return;
+
+			if (!paint.curvePoints) paint.curvePoints = [];
+
+			if (event.type === "touchstart") {
+				var now = Date.now();
+				if (paint.curvePoints.length && paint.curveTouchTime && now - paint.curveTouchTime < 400 && paint.curveTouchScreen) {
+					var tdx = scaledCoords[0] - paint.curveTouchScreen[0];
+					var tdy = scaledCoords[1] - paint.curveTouchScreen[1];
+					if (tdx * tdx + tdy * tdy < 20 * 20) {
+						if (paint.curvePoints.length >= 2) paint.finishCurveTool();
+						else paint.cancelCurveTool();
+						return;
+					}
+				}
+				paint.curveTouchTime = now;
+				paint.curveTouchScreen = [scaledCoords[0], scaledCoords[1]];
+			}
+
+			var last = paint.curvePoints[paint.curvePoints.length - 1];
+			if (last) {
+				var ldx = (last[0] - worldPoint[0]) * paint.local.zoom;
+				var ldy = (last[1] - worldPoint[1]) * paint.local.zoom;
+				if (ldx * ldx + ldy * ldy < 3 * 3) {
+					paint.drawCurvePreview(null);
+					return;
+				}
+			}
+
+			paint.curvePoints.push(worldPoint);
+			paint.drawCurvePreview(null);
+			return;
+		}
+
+		if (event.type === "mousemove" || event.type === "touchmove") {
+			if (!paint.curvePoints || !paint.curvePoints.length) return;
+			paint.drawCurvePreview(worldPoint);
 		}
 	},
 	brush: function brush (paint, event, type) {
