@@ -40,7 +40,8 @@ Settings can be passed as the second argument:
 var paint = new Paint(container, {
 	maxSize: 100,                          // Maximum tool size
 	maxLineLength: 200,
-	brushSizeInput: "number"               // "slider" (default) or "number"
+	brushSizeInput: "number",              // "slider" (default) or "number"
+	textRotation: 0                        // Text angle in degrees
 });
 ```
 
@@ -140,6 +141,22 @@ Path:
 	erase: boolean              // Optional: true for an eraser path
 }
 ```
+
+Text:
+
+```js
+{
+	type: "text",
+	text: string,
+	x: int, y: int,
+	size: int,
+	color: string,
+	rotation: number,           // Optional: degrees, 0 when omitted
+	layer: int
+}
+```
+
+Text rotation can be changed with `paint.setTextRotation(degrees)` or the `textRotation` setting. It applies to new text drawings and is stored on the drawing so all clients render it the same way.
 
 Paths are used for freehand strokes, eraser strokes, pressure strokes and curves. They are drawn as connected points; a path with only one point is rendered as a dot. If any point has a pressure value, the stroke width follows the pressure at each point.
 

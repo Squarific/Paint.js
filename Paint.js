@@ -8,6 +8,7 @@ function Paint (container, settings) {
 
 	this.scale = [1, 1]; // Used for horizontal and vertical mirror
 	this.rotation = 0; // Rotation in degrees
+	this.textRotation = this.normalizeTextRotation(this.settings.textRotation);
 	
 	this.frames = []; // The frames that will be displayed
 	// Contains objects of the form: {leftTop: [0,0], width: 500, height: 100, shift: 200, opacity: 0.4}
@@ -90,7 +91,8 @@ Paint.prototype.IMAGE_IMPORT_INITIAL_SIZE = 256;
 Paint.prototype.defaultSettings = {
 	maxSize: 100,
 	maxLineLength: 200,
-	brushSizeInput: "slider"
+	brushSizeInput: "slider",
+	textRotation: 0
 };
 
 Paint.prototype.defaultShortcuts = [
@@ -355,6 +357,46 @@ Paint.prototype.setRotation = function setRotation (value) {
 		rotation: this.rotation,
 		scale: this.scale
 	});
+};
+
+Paint.prototype.normalizeTextRotation = function normalizeTextRotation (value) {
+	value = Number(value);
+	if (!isFinite(value)) return 0;
+	value = value % 360;
+	if (value > 180) value -= 360;
+	if (value <= -180) value += 360;
+	return value;
+};
+
+Paint.prototype.setTextRotation = function setTextRotation (value) {
+	this.textRotation = this.normalizeTextRotation(value);
+	this.settings.textRotation = this.textRotation;
+	if (this.textToolInput && this.lastMovePoint) {
+		this.drawTextPreview(this.textToolInput.value, this.lastMovePoint[0], this.lastMovePoint[1]);
+	}
+	this.dispatchEvent({
+		type: "textrotationchange",
+		rotation: this.textRotation
+	});
+	return this.textRotation;
+};
+
+Paint.prototype.drawTextPreview = function drawTextPreview (text, x, y) {
+	var context = this.effectsCanvasCtx;
+	context.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
+	if (!text) return;
+
+	context.save();
+	context.font = (this.current_size * this.local.zoom) + "px Verdana, Geneva, sans-serif";
+	if (this.current_color && this.current_color.type === "gradient") {
+		context.fillStyle = this.current_color[0] ? this.current_color[0].color.toRgbString() : "#000000";
+	} else {
+		context.fillStyle = this.current_color && typeof this.current_color.toRgbString === "function" ? this.current_color.toRgbString() : "#000000";
+	}
+	context.translate(x, y);
+	context.rotate(this.textRotation * Math.PI / 180);
+	context.fillText(text.slice(0, 256), 0, 0);
+	context.restore();
 };
 
 Paint.prototype.createCanvasForLayer = function createCanvasForLayer (name, layerId) {
@@ -4256,6 +4298,7 @@ Paint.prototype.tools = {
 			// Remove lastmove data
 			delete paint.lastMovePoint;
 			delete paint.lastToolText;
+			paint.effectsCanvasCtx.clearRect(0, 0, paint.effectsCanvas.width, paint.effectsCanvas.height);
 
 			// Remove the text tool from dom and paint object
 			paint.textToolInput && paint.container.removeChild(paint.textToolInput);
@@ -4263,9 +4306,13 @@ Paint.prototype.tools = {
 			return;
 		}
 
-		// Get the coordinates relative to the canvas
-		var targetCoords = paint.getCoords(event);
-		var scaledCoords = paint.scaledCoords(targetCoords, event);
+		var targetCoords = null;
+		var scaledCoords = null;
+		if (event && typeof event === "object") {
+			// Get the coordinates relative to the canvas
+			targetCoords = paint.getCoords(event);
+			scaledCoords = paint.scaledCoords(targetCoords, event);
+		}
 
 		// Create an input for the text if one doesn't exist
 		if (!paint.textToolInput) {
@@ -4282,47 +4329,38 @@ Paint.prototype.tools = {
 
 		paint.textToolInput.focus();
 
-		if ((event.type == "mouseup" || event.type == "touchend") && paint.textToolInput.value) {
+		if ((event.type == "mousedown" || event.type == "touchstart") && scaledCoords) {
+			paint.lastMovePoint = scaledCoords;
+			paint.drawTextPreview(paint.textToolInput.value, scaledCoords[0], scaledCoords[1]);
+		}
+
+		if ((event.type == "mouseup" || event.type == "touchend") && scaledCoords && paint.textToolInput.value) {
+			paint.lastMovePoint = scaledCoords;
 			paint.addUserDrawing({
 				type: "text",
 				text: paint.textToolInput.value.slice(0, 256) || "",
 				x: Math.round(paint.local.leftTopX + (scaledCoords[0] / paint.local.zoom)),
 				y: Math.round(paint.local.leftTopY + (scaledCoords[1] / paint.local.zoom)),
 				size: paint.current_size,
-				color: paint.current_color
+				color: paint.current_color,
+				rotation: paint.textRotation || 0
 			});
 			paint.textToolInput.value = "";
+			paint.lastToolText = "";
+			paint.effectsCanvasCtx.clearRect(0, 0, paint.effectsCanvas.width, paint.effectsCanvas.height);
 		}
 
-		if (event.type == "mousemove" || event.type == "touchmove") {
-			paint.lastMovePoint = paint.lastMovePoint || [0, 0];
-
-			paint.effectsCanvasCtx.font = paint.current_size * paint.local.zoom + "px Verdana, Geneva, sans-serif";
-
-			// Remove the old text and draw the new one (use half height margin)
-			paint.effectsCanvasCtx.clearRect(paint.lastMovePoint[0],
-			                                 paint.lastMovePoint[1] - (paint.current_size * paint.local.zoom * 1.5),
-			                                 paint.effectsCanvasCtx.measureText(paint.lastToolText).width,
-			                                 paint.current_size * paint.local.zoom * 2);
-
-			paint.effectsCanvasCtx.fillStyle = paint.current_color.toRgbString();
-			paint.effectsCanvasCtx.fillText(paint.textToolInput.value.slice(0, 256), scaledCoords[0], scaledCoords[1]);
-
-			paint.lastToolText = paint.textToolInput.value.slice(0, 256);
+		if ((event.type == "mousemove" || event.type == "touchmove") && scaledCoords) {
 			paint.lastMovePoint = scaledCoords;
+			paint.lastToolText = paint.textToolInput.value.slice(0, 256);
+			paint.drawTextPreview(paint.lastToolText, scaledCoords[0], scaledCoords[1]);
 		}
 
 		if (event == "redraw") {
-			paint.effectsCanvasCtx.font = paint.current_size * paint.local.zoom + "px Verdana, Geneva, sans-serif";
-			// Remove the old text and draw the new one (use half height margin)
-			paint.effectsCanvasCtx.clearRect(paint.lastMovePoint[0],
-			                                 paint.lastMovePoint[1] - (paint.current_size * paint.local.zoom * 1.5),
-			                                 paint.effectsCanvasCtx.measureText(paint.lastToolText).width,
-			                                 paint.current_size * paint.local.zoom * 2);
-
-			paint.effectsCanvasCtx.fillStyle = paint.current_color.toRgbString();
-			paint.effectsCanvasCtx.fillText(paint.textToolInput.value.slice(0, 256), paint.lastMovePoint[0], paint.lastMovePoint[1]);
-			paint.lastToolText = paint.textToolInput.value.slice(0, 256);
+			if (paint.lastMovePoint) {
+				paint.lastToolText = paint.textToolInput.value.slice(0, 256);
+				paint.drawTextPreview(paint.lastToolText, paint.lastMovePoint[0], paint.lastMovePoint[1]);
+			}
 		}
 	},
 	change_size: function change_size (paint, event) {
@@ -4508,20 +4546,52 @@ Paint.prototype.drawFunctions = {
 		this.drawPath(drawing, context, tiledCanvas);
 	},
 	text: function (context, drawing, tiledCanvas) {
-		context.font = drawing.size + "px Verdana, Geneva, sans-serif";
-		context.fillStyle = drawing.color.toRgbString();
+		var rotation = typeof drawing.rotation === "number" && isFinite(drawing.rotation) ? drawing.rotation : 0;
+		var color = drawing.color && typeof drawing.color.toRgbString === "function" ? drawing.color.toRgbString() : tinycolor(drawing.color || "#000000").toRgbString();
 
-		context.fillText(drawing.text, drawing.x, drawing.y);
+		context.save();
+		context.font = drawing.size + "px Verdana, Geneva, sans-serif";
+		context.fillStyle = color;
+		if (rotation) {
+			context.translate(drawing.x, drawing.y);
+			context.rotate(rotation * Math.PI / 180);
+			context.fillText(drawing.text, 0, 0);
+		} else {
+			context.fillText(drawing.text, drawing.x, drawing.y);
+		}
+		context.restore();
 
 		if (tiledCanvas) {
 			// Context can't be used because it's a tiledCanvas context
 			// and that doesnt have a meastureText function that actually returns
 			// valid data, so we need to create a hidden context
 			var hiddenContext = document.createElement("canvas").getContext("2d");
-			hiddenContext.font = drawing.size + "pt Verdana, Geneva, sans-serif";
+			hiddenContext.font = drawing.size + "px Verdana, Geneva, sans-serif";
 			var textWidth = hiddenContext.measureText(drawing.text).width;
 
-			tiledCanvas.drawingRegion(drawing.x, drawing.y - drawing.size, drawing.x + textWidth, drawing.y, drawing.size);
+			if (rotation) {
+				var angle = rotation * Math.PI / 180;
+				var cos = Math.cos(angle);
+				var sin = Math.sin(angle);
+				var corners = [
+					[0, -drawing.size],
+					[textWidth, -drawing.size],
+					[textWidth, drawing.size * 0.4],
+					[0, drawing.size * 0.4]
+				];
+				var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+				for (var k = 0; k < corners.length; k++) {
+					var cornerX = drawing.x + corners[k][0] * cos - corners[k][1] * sin;
+					var cornerY = drawing.y + corners[k][0] * sin + corners[k][1] * cos;
+					minX = Math.min(minX, cornerX);
+					minY = Math.min(minY, cornerY);
+					maxX = Math.max(maxX, cornerX);
+					maxY = Math.max(maxY, cornerY);
+				}
+				tiledCanvas.drawingRegion(minX, minY, maxX, maxY, drawing.size);
+			} else {
+				tiledCanvas.drawingRegion(drawing.x, drawing.y - drawing.size, drawing.x + textWidth, drawing.y, drawing.size);
+			}
 			tiledCanvas.executeNoRedraw();
 		}
 	},
