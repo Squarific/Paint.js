@@ -74,6 +74,9 @@ Paint.prototype.MAX_RANDOM_COORDS = 1048576;
 Paint.prototype.FIX_CANVAS_PIXEL_SIZE = 0;
 Paint.prototype.PATH_PRECISION = 1000;
 Paint.prototype.MIN_PATH_WIDTH = 1.001;
+Paint.prototype.FILL_MAX_PIXELS = 500000;
+Paint.prototype.FILL_WARNING_THRESHOLD = 50000;
+Paint.prototype.FILL_MAX_RECTS = 20000;
 
 Paint.prototype.defaultSettings = {
 	maxSize: 100,
@@ -83,6 +86,7 @@ Paint.prototype.defaultSettings = {
 Paint.prototype.defaultShortcuts = [
 	{ id: "brush", label: "Brush tool", key: 66 },
 	{ id: "eraser", label: "Eraser tool", key: 69 },
+	{ id: "fill", label: "Fill tool", key: 70 },
 	{ id: "grab", label: "Grab tool", key: 71 },
 	{ id: "line", label: "Line tool", key: 76 },
 	{ id: "picker", label: "Picker tool", key: 80 },
@@ -669,7 +673,7 @@ Paint.prototype.forEachTiledCanvas = function forEachTiledCanvas (callback) {
 };
 
 Paint.prototype.isDrawingTool = function isDrawingTool (tool) {
-	return tool === "brush" || tool === "eraser" || tool === "line" || tool === "block" || tool === "text";
+	return tool === "brush" || tool === "eraser" || tool === "fill" || tool === "line" || tool === "block" || tool === "text";
 };
 
 Paint.prototype.addCoordDom = function addCoordDom (container) {
@@ -839,7 +843,7 @@ Paint.prototype.finalizeAll = function finalizeAll (amountToKeep) {
 	this.drawDrawings("public", this.publicdrawings);
 	for (var k = 0; k < this.layerOrder.length; k++) {
 		var state = this.layerStates[this.layerOrder[k]];
-		if (state) this.reapplyPublicErasers(state);
+		if (state) this.reapplyBackgroundDrawings(state);
 	}
 };
 
@@ -1273,14 +1277,500 @@ Paint.prototype.applyEraserPath = function applyEraserPath (path, layerState) {
 	this.applyEraserToBackgroundLayer(path, layerState);
 };
 
-Paint.prototype.reapplyPublicErasers = function reapplyPublicErasers (state) {
+Paint.prototype.isBackgroundFill = function isBackgroundFill (drawing) {
+	return !!drawing && drawing.type === "fill" && !!drawing.behind;
+};
+
+Paint.prototype.isBackgroundOperation = function isBackgroundOperation (drawing) {
+	return !!drawing && (!!drawing.erase || this.isBackgroundFill(drawing));
+};
+
+Paint.prototype.applyFillBehindToBackgroundLayer = function applyFillBehindToBackgroundLayer (drawing, state) {
+	if (!drawing || !state || !Array.isArray(drawing.rects) || !drawing.rects.length) return;
+
+	var paint = this;
+	var background = state.background;
+	var chunkSize = background.settings.chunkSize;
+	var buckets = {};
+
+	for (var k = 0; k < drawing.rects.length; k++) {
+		var rect = drawing.rects[k];
+		if (!Array.isArray(rect) || rect.length < 4) continue;
+		var x = rect[0], y = rect[1], width = rect[2], height = rect[3];
+		if (typeof x !== "number" || typeof y !== "number" || typeof width !== "number" || typeof height !== "number") continue;
+		if (width <= 0 || height <= 0) continue;
+
+		var startCX = Math.floor(x / chunkSize), endCX = Math.floor((x + width - 1) / chunkSize);
+		var startCY = Math.floor(y / chunkSize), endCY = Math.floor((y + height - 1) / chunkSize);
+		for (var cx = startCX; cx <= endCX; cx++) {
+			for (var cy = startCY; cy <= endCY; cy++) {
+				var key = cx + ":" + cy;
+				if (!buckets[key]) buckets[key] = { cx: cx, cy: cy, rects: [] };
+				buckets[key].rects.push(rect);
+			}
+		}
+	}
+
+	var color = drawing.color && typeof drawing.color.toRgbString === "function" ? drawing.color : tinycolor(drawing.color);
+	var colorString = color.toRgbString();
+
+	function applyBucket(bucket) {
+		var cx = bucket.cx, cy = bucket.cy;
+		if (background.chunks[cx] && background.chunks[cx][cy] === "empty") {
+			background.chunks[cx][cy] = background.newCtx(chunkSize, chunkSize, -cx * chunkSize, -cy * chunkSize);
+		}
+		var chunk = background.chunks[cx] && background.chunks[cx][cy];
+		if (!chunk || chunk === "empty") return false;
+
+		paint.captureBaseSnapshot(state, cx, cy);
+		chunk.save();
+		chunk.globalCompositeOperation = "destination-over";
+		chunk.fillStyle = colorString;
+		for (var i = 0; i < bucket.rects.length; i++) {
+			var r = bucket.rects[i];
+			chunk.fillRect(r[0], r[1], r[2], r[3]);
+		}
+		chunk.restore();
+		chunk.hasBeenDrawnOn = true;
+		return true;
+	}
+
+	var redrew = false;
+	for (var key in buckets) {
+		(function (bucket) {
+			var chunk = background.chunks[bucket.cx] && background.chunks[bucket.cx][bucket.cy];
+			if (chunk) {
+				if (applyBucket(bucket)) redrew = true;
+				return;
+			}
+			if (typeof background.requestUserChunk === "function") {
+				background.requestChunk(bucket.cx, bucket.cy, function () {
+					if (applyBucket(bucket)) background.redrawOnce();
+				});
+			}
+		})(buckets[key]);
+	}
+
+	if (redrew) background.redrawOnce();
+};
+
+Paint.prototype.applyBackgroundOperation = function applyBackgroundOperation (drawing, state) {
+	if (!drawing || !state) return;
+	if (drawing.erase) this.applyEraserToBackgroundLayer(drawing, state);
+	else if (this.isBackgroundFill(drawing)) this.applyFillBehindToBackgroundLayer(drawing, state);
+};
+
+Paint.prototype.reapplyBackgroundDrawings = function reapplyBackgroundDrawings (state) {
 	if (!state) return;
 	for (var k = 0; k < this.publicdrawings.length; k++) {
 		var drawing = this.publicdrawings[k];
-		if (!drawing || !drawing.erase) continue;
+		if (!this.isBackgroundOperation(drawing)) continue;
 		if (this.getDrawingLayerState(drawing) !== state) continue;
-		this.applyEraserToBackgroundLayer(drawing, state);
+		this.applyBackgroundOperation(drawing, state);
 	}
+};
+
+Paint.prototype.getFillColor = function getFillColor () {
+	var color = this.current_color;
+	if (color && color.type === "gradient") {
+		color = color[0] ? color[0].color : "#000000";
+	}
+	return tinycolor(color);
+};
+
+Paint.prototype.getFillColorKey = function getFillColorKey (color) {
+	var rgb = color.toRgb();
+	var alpha = typeof color.getAlpha === "function" ? color.getAlpha() : rgb.a;
+	return (((rgb.r & 255) << 24) | ((rgb.g & 255) << 16) | ((rgb.b & 255) << 8) | (Math.round(alpha * 255) & 255)) >>> 0;
+};
+
+Paint.prototype.createLayerFillReader = function createLayerFillReader (layerState) {
+	var chunkSize = layerState.background.settings.chunkSize;
+	var rowCache = {};
+	var rowCacheSize = 0;
+	var MAX_CACHED_ROWS = 2048;
+	var emptyRow = { pixels: null };
+
+	function pack(r, g, b, a) {
+		return (((r & 255) << 24) | ((g & 255) << 16) | ((b & 255) << 8) | (a & 255)) >>> 0;
+	}
+
+	function getRow(cx, cy, ly) {
+		var key = cx + ":" + cy + ":" + ly;
+		var cached = rowCache[key];
+		if (cached) return cached;
+
+		var bgChunk = layerState.background.chunks[cx] && layerState.background.chunks[cx][cy];
+		var pubChunk = layerState.public.chunks[cx] && layerState.public.chunks[cx][cy];
+		var hasBg = bgChunk && bgChunk !== "empty";
+		var hasPub = pubChunk && pubChunk !== "empty";
+		if (!hasBg && !hasPub) return emptyRow;
+
+		var bgData = hasBg ? bgChunk.getImageData(0, ly, chunkSize, 1).data : null;
+		var pubData = hasPub ? pubChunk.getImageData(0, ly, chunkSize, 1).data : null;
+		var pixels = new Uint32Array(chunkSize);
+
+		for (var k = 0; k < chunkSize; k++) {
+			var offset = k * 4;
+			var br = bgData ? bgData[offset] : 0,
+			    bg = bgData ? bgData[offset + 1] : 0,
+			    bb = bgData ? bgData[offset + 2] : 0,
+			    ba = bgData ? bgData[offset + 3] : 0;
+			var sr = pubData ? pubData[offset] : 0,
+			    sg = pubData ? pubData[offset + 1] : 0,
+			    sb = pubData ? pubData[offset + 2] : 0,
+			    sa = pubData ? pubData[offset + 3] : 0;
+
+			if (sa === 0) {
+				pixels[k] = pack(br, bg, bb, ba);
+			} else if (sa === 255) {
+				pixels[k] = pack(sr, sg, sb, 255);
+			} else if (ba === 0) {
+				pixels[k] = pack(sr, sg, sb, sa);
+			} else {
+				var srcA = sa / 255;
+				var dstA = ba / 255;
+				var outA = srcA + dstA * (1 - srcA);
+				if (outA <= 0) {
+					pixels[k] = 0;
+				} else {
+					var dstFactor = dstA * (1 - srcA);
+					var outR = Math.round((sr * srcA + br * dstFactor) / outA);
+					var outG = Math.round((sg * srcA + bg * dstFactor) / outA);
+					var outB = Math.round((sb * srcA + bb * dstFactor) / outA);
+					pixels[k] = pack(outR, outG, outB, Math.round(outA * 255));
+				}
+			}
+		}
+
+		var row = { pixels: pixels };
+		if (rowCacheSize >= MAX_CACHED_ROWS) {
+			rowCache = {};
+			rowCacheSize = 0;
+		}
+		rowCache[key] = row;
+		rowCacheSize++;
+		return row;
+	}
+
+	return function getPixel(x, y) {
+		var cx = Math.floor(x / chunkSize);
+		var cy = Math.floor(y / chunkSize);
+		var row = getRow(cx, cy, y - cy * chunkSize);
+		if (!row.pixels) return 0;
+		return row.pixels[x - cx * chunkSize];
+	};
+};
+
+Paint.prototype.buildFillRects = function buildFillRects (runsByRow, maxRects) {
+	var ys = Object.keys(runsByRow).map(Number).sort(function (a, b) { return a - b; });
+	var rects = [];
+	var active = {};
+
+	for (var yi = 0; yi < ys.length; yi++) {
+		var y = ys[yi];
+		var rowRuns = runsByRow[y];
+		rowRuns.sort(function (a, b) { return a[0] - b[0]; });
+		var nextActive = {};
+		for (var ri = 0; ri < rowRuns.length; ri++) {
+			var run = rowRuns[ri];
+			var key = run[0] + ":" + run[1];
+			var existing = active[key];
+			if (existing && existing[1] + existing[3] === y) {
+				existing[3]++;
+				nextActive[key] = existing;
+			} else {
+				var rect = [run[0], y, run[1] - run[0] + 1, 1];
+				rects.push(rect);
+				nextActive[key] = rect;
+			}
+		}
+		active = nextActive;
+	}
+
+	if (rects.length > maxRects) return { error: "This fill area is too complex to apply." };
+
+	var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+	for (var k = 0; k < rects.length; k++) {
+		var r = rects[k];
+		minX = Math.min(minX, r[0]);
+		minY = Math.min(minY, r[1]);
+		maxX = Math.max(maxX, r[0] + r[2] - 1);
+		maxY = Math.max(maxY, r[1] + r[3] - 1);
+	}
+
+	return {
+		rects: rects,
+		minX: minX,
+		minY: minY,
+		maxX: maxX,
+		maxY: maxY
+	};
+};
+
+Paint.prototype.computeLimitedFill = function computeLimitedFill (layerState, startX, startY) {
+	var maxPixels = this.FILL_MAX_PIXELS;
+	var maxRects = this.FILL_MAX_RECTS;
+	var getPixel = this.createLayerFillReader(layerState);
+	var targetColor = getPixel(startX, startY);
+
+	var side = Math.ceil(Math.sqrt(maxPixels));
+	if (side * side < maxPixels) side++;
+	var minX = startX - Math.floor(side / 2);
+	var minY = startY - Math.floor(side / 2);
+	var width = side;
+	var height = side;
+
+	var visited = new Uint8Array(width * height);
+	var queue = new Int32Array(maxPixels);
+	var tail = 0;
+
+	function enqueue(lx, ly) {
+		if (tail >= maxPixels) return;
+		if (lx < 0 || ly < 0 || lx >= width || ly >= height) return;
+		var idx = ly * width + lx;
+		if (visited[idx]) return;
+		if (getPixel(minX + lx, minY + ly) !== targetColor) {
+			visited[idx] = 2;
+			return;
+		}
+		visited[idx] = 1;
+		queue[tail++] = idx;
+	}
+
+	enqueue(startX - minX, startY - minY);
+	var head = 0;
+	while (head < tail && tail < maxPixels) {
+		var idx = queue[head++];
+		var lx = idx % width;
+		var ly = (idx - lx) / width;
+		enqueue(lx + 1, ly);
+		if (tail >= maxPixels) break;
+		enqueue(lx - 1, ly);
+		if (tail >= maxPixels) break;
+		enqueue(lx, ly + 1);
+		if (tail >= maxPixels) break;
+		enqueue(lx, ly - 1);
+	}
+
+	var runsByRow = {};
+	var pixelCount = 0;
+	for (var row = 0; row < height; row++) {
+		var x = 0;
+		while (x < width) {
+			if (visited[row * width + x] === 1) {
+				var runStart = x;
+				while (x < width && visited[row * width + x] === 1) x++;
+				(runsByRow[minY + row] = runsByRow[minY + row] || []).push([minX + runStart, minX + x - 1]);
+				pixelCount += x - runStart;
+			} else {
+				x++;
+			}
+		}
+	}
+
+	var built = this.buildFillRects(runsByRow, maxRects);
+	if (built.error) return built;
+	built.pixelCount = pixelCount;
+	built.targetColor = targetColor;
+	return built;
+};
+
+Paint.prototype.computeFill = function computeFill (layerState, startX, startY) {
+	if (!layerState) return { error: "Fill is not available." };
+
+	var paint = this;
+	var maxPixels = this.FILL_MAX_PIXELS;
+	var maxRects = this.FILL_MAX_RECTS;
+	var getPixel = this.createLayerFillReader(layerState);
+	var targetColor = getPixel(startX, startY);
+	var targetAlpha = targetColor & 255;
+	var visitedRows = {};
+	var runsByRow = {};
+	var pixelCount = 0;
+
+	function limitedFill() {
+		var result = paint.computeLimitedFill(layerState, startX, startY);
+		if (!result.error) {
+			result.truncated = true;
+			result.behind = targetAlpha === 0;
+		}
+		return result;
+	}
+
+	function isVisited(y, x) {
+		var intervals = visitedRows[y];
+		if (!intervals) return false;
+		for (var k = 0; k < intervals.length; k++) {
+			if (x < intervals[k][0]) return false;
+			if (x <= intervals[k][1]) return true;
+		}
+		return false;
+	}
+
+	function addVisited(y, x1, x2) {
+		var intervals = visitedRows[y] || [];
+		var merged = [];
+		var newStart = x1;
+		var newEnd = x2;
+		var inserted = false;
+
+		for (var k = 0; k < intervals.length; k++) {
+			var interval = intervals[k];
+			if (interval[1] + 1 < newStart) {
+				merged.push(interval);
+			} else if (newEnd + 1 < interval[0]) {
+				if (!inserted) {
+					merged.push([newStart, newEnd]);
+					inserted = true;
+				}
+				merged.push(interval);
+			} else {
+				newStart = Math.min(newStart, interval[0]);
+				newEnd = Math.max(newEnd, interval[1]);
+			}
+		}
+		if (!inserted) merged.push([newStart, newEnd]);
+		visitedRows[y] = merged;
+	}
+
+	var stack = [[startX, startY]];
+
+	function scanNeighbor(ny, x1, x2) {
+		var x = x1;
+		while (x <= x2) {
+			if (getPixel(x, ny) !== targetColor) {
+				x++;
+				continue;
+			}
+			if (isVisited(ny, x)) {
+				x++;
+				continue;
+			}
+			stack.push([x, ny]);
+			while (x <= x2 && getPixel(x, ny) === targetColor) x++;
+		}
+	}
+
+	while (stack.length) {
+		var seed = stack.pop();
+		var sx = seed[0], sy = seed[1];
+		if (isVisited(sy, sx) || getPixel(sx, sy) !== targetColor) continue;
+
+		var x1 = sx, x2 = sx;
+		while (true) {
+			if (x2 - x1 + 1 > maxPixels) return limitedFill();
+			var nx = x1 - 1;
+			if (getPixel(nx, sy) === targetColor && !isVisited(sy, nx)) x1 = nx;
+			else break;
+		}
+		while (true) {
+			if (x2 - x1 + 1 > maxPixels) return limitedFill();
+			var nx = x2 + 1;
+			if (getPixel(nx, sy) === targetColor && !isVisited(sy, nx)) x2 = nx;
+			else break;
+		}
+
+		var span = x2 - x1 + 1;
+		if (pixelCount + span > maxPixels) return limitedFill();
+		pixelCount += span;
+		addVisited(sy, x1, x2);
+		(runsByRow[sy] = runsByRow[sy] || []).push([x1, x2]);
+
+		scanNeighbor(sy - 1, x1, x2);
+		scanNeighbor(sy + 1, x1, x2);
+	}
+
+	if (targetAlpha === 0) {
+		var fringeRows = {};
+		var fringeSeen = {};
+		var fringeQueue = [];
+		var fringeCount = 0;
+		var fringeLeaked = false;
+		var maxFringe = maxPixels - pixelCount;
+
+		function addFringe(x, y) {
+			if (fringeLeaked) return;
+			var pixel = getPixel(x, y);
+			var alpha = pixel & 255;
+			if (alpha === 0) {
+				if (!isVisited(y, x)) fringeLeaked = true;
+				return;
+			}
+			if (alpha === 255) return;
+			var key = x + ":" + y;
+			if (fringeSeen[key]) return;
+			fringeSeen[key] = true;
+			if (fringeCount >= maxFringe) {
+				fringeLeaked = true;
+				return;
+			}
+			fringeCount++;
+			fringeQueue.push([x, y]);
+			(fringeRows[y] = fringeRows[y] || []).push(x);
+		}
+
+		var exactYs = Object.keys(visitedRows);
+		for (var eyi = 0; eyi < exactYs.length && !fringeLeaked; eyi++) {
+			var ey = Number(exactYs[eyi]);
+			var intervals = visitedRows[ey];
+			for (var ii = 0; ii < intervals.length && !fringeLeaked; ii++) {
+				var interval = intervals[ii];
+				addFringe(interval[0] - 1, ey);
+				addFringe(interval[1] + 1, ey);
+				for (var ex = interval[0]; ex <= interval[1] && !fringeLeaked; ex++) {
+					addFringe(ex, ey - 1);
+					addFringe(ex, ey + 1);
+				}
+			}
+		}
+
+		var fHead = 0;
+		while (fHead < fringeQueue.length && !fringeLeaked) {
+			var fp = fringeQueue[fHead++];
+			var fx = fp[0], fy = fp[1];
+			addFringe(fx - 1, fy);
+			addFringe(fx + 1, fy);
+			addFringe(fx, fy - 1);
+			addFringe(fx, fy + 1);
+		}
+
+		if (!fringeLeaked && fringeCount > 0) {
+			pixelCount += fringeCount;
+			for (var fyKey in fringeRows) {
+				var fy = Number(fyKey);
+				var xs = fringeRows[fy];
+				var mergedIntervals = (runsByRow[fy] || []).slice();
+				for (var xi = 0; xi < xs.length; xi++) mergedIntervals.push([xs[xi], xs[xi]]);
+				mergedIntervals.sort(function (a, b) { return a[0] - b[0]; });
+				var mergedRuns = [];
+				for (var mi = 0; mi < mergedIntervals.length; mi++) {
+					var mergedRun = mergedIntervals[mi];
+					if (mergedRuns.length && mergedRun[0] <= mergedRuns[mergedRuns.length - 1][1] + 1) {
+						mergedRuns[mergedRuns.length - 1][1] = Math.max(mergedRuns[mergedRuns.length - 1][1], mergedRun[1]);
+					} else {
+						mergedRuns.push([mergedRun[0], mergedRun[1]]);
+					}
+				}
+				runsByRow[fy] = mergedRuns;
+			}
+		}
+	}
+
+	var built = this.buildFillRects(runsByRow, maxRects);
+	if (built.error) return built;
+	built.pixelCount = pixelCount;
+	built.targetColor = targetColor;
+	built.behind = targetAlpha === 0;
+	built.truncated = false;
+	return built;
+};
+
+Paint.prototype.applyFillDrawing = function applyFillDrawing (drawing, layerState) {
+	if (!drawing || !this.isActiveLayerVisible()) return;
+	if (this.activeLayerId !== drawing.layer) return;
+	if (this.getLayerStateById(drawing.layer) !== layerState) return;
+	this.addUserDrawing(drawing);
 };
 
 Paint.prototype.drawPathTiledCanvas = function drawPathTiledCanvas (path, ctx, tiledCanvas) {
@@ -1482,8 +1972,11 @@ Paint.prototype.addPublicDrawings = function addPublicDrawings (drawings) {
 Paint.prototype.addPublicDrawing = function addPublicDrawing (drawing) {
 	drawing.layer = this.resolveLayerId(drawing.layer);
 	this.publicdrawings.push(drawing);
+	var layerState = this.getDrawingLayerState(drawing);
 	if (drawing.erase) {
-		this.applyEraserPath(drawing, this.getDrawingLayerState(drawing));
+		this.applyEraserPath(drawing, layerState);
+	} else if (this.isBackgroundFill(drawing)) {
+		this.applyFillBehindToBackgroundLayer(drawing, layerState);
 	} else {
 		this.drawDrawing("public", drawing);
 	}
@@ -1508,7 +2001,7 @@ Paint.prototype.undodrawings = function undodrawings (socketid, all) {
 	this.drawDrawings("public", this.publicdrawings);
 	for (var layerIndex = 0; layerIndex < this.layerOrder.length; layerIndex++) {
 		var state = this.layerStates[this.layerOrder[layerIndex]];
-		if (state) this.reapplyPublicErasers(state);
+		if (state) this.reapplyBackgroundDrawings(state);
 	}
 	this.redrawFrames();
 };
@@ -1715,6 +2208,7 @@ Paint.prototype.drawDrawings = function drawDrawings (layer, drawings) {
 		var layerState = this.getDrawingLayerState(drawing);
 		var target = layerState && layerState[layer];
 		if (!target) continue;
+		if (layer === "public" && this.isBackgroundFill(drawing)) continue;
 
 		if (typeof this.drawFunctions[drawing.type] == "function")
 			this.drawFunctions[drawing.type].call(this, target.context, drawing, target);
@@ -1737,6 +2231,10 @@ Paint.prototype.drawDrawing = function drawDrawing (layer, drawing) {
 	var layerState = this.getDrawingLayerState(drawing);
 	var target = layerState && layerState[layer];
 	if (!target) return;
+	if (layer === "public" && this.isBackgroundFill(drawing)) {
+		this.applyFillBehindToBackgroundLayer(drawing, layerState);
+		return;
+	}
 
 	if (typeof this.drawFunctions[drawing.type] == "function")
 		this.drawFunctions[drawing.type].call(this, target.context, drawing, target);
@@ -1900,6 +2398,13 @@ Paint.prototype.createControlArray = function createControlArray () {
 		image: "images/icons/eraser.png",
 		title: "Change tool to eraser",
 		value: "eraser",
+		action: this.changeTool.bind(this)
+	}, {
+		name: "fill",
+		type: "button",
+		image: "images/icons/fill.png",
+		title: "Change tool to fill",
+		value: "fill",
 		action: this.changeTool.bind(this)
 	}, {
 		name: "text",
@@ -2428,6 +2933,64 @@ Paint.prototype.tools = {
 	eraser: function eraser (paint, event) {
 		this.brush(paint, event, "eraser");
 	},
+	fill: function fill (paint, event) {
+		if (event === "remove") {
+			paint.effectsCanvas.style.cursor = "";
+			return;
+		}
+		if (event === "setup") {
+			paint.effectsCanvas.style.cursor = "crosshair";
+			return;
+		}
+		if (!event || typeof event !== "object") return;
+		if (event.type !== "mousedown" && event.type !== "touchstart") return;
+		if (paint.rightClick || (event.type === "mousedown" && event.button !== 0)) return;
+
+		var targetCoords = paint.getCoords(event);
+		var scaledCoords = paint.scaledCoords(targetCoords, event);
+		var layerState = paint.getActiveLayerState();
+		if (!layerState) return;
+
+		var worldX = Math.floor(layerState.background.leftTopX + scaledCoords[0] / layerState.background.zoom);
+		var worldY = Math.floor(layerState.background.leftTopY + scaledCoords[1] / layerState.background.zoom);
+		var fill = paint.computeFill(layerState, worldX, worldY);
+		if (fill.error) {
+			paint.dispatchEvent({ type: "fillerror", message: fill.error });
+			return;
+		}
+		if (!fill.rects || !fill.rects.length) return;
+
+		var color = paint.getFillColor();
+		if (paint.getFillColorKey(color) === fill.targetColor) return;
+
+		var drawing = {
+			type: "fill",
+			color: color,
+			rects: fill.rects,
+			pixelCount: fill.pixelCount,
+			behind: !!fill.behind,
+			x: fill.minX,
+			y: fill.minY,
+			x1: fill.maxX,
+			y1: fill.maxY,
+			size: 0,
+			layer: layerState.id
+		};
+
+		if (fill.truncated || fill.pixelCount >= paint.FILL_WARNING_THRESHOLD) {
+			paint.dispatchEvent({
+				type: "fillwarning",
+				drawing: drawing,
+				pixelCount: fill.pixelCount,
+				inkUsage: fill.pixelCount,
+				truncated: !!fill.truncated,
+				limit: paint.FILL_MAX_PIXELS,
+				confirm: paint.applyFillDrawing.bind(paint, drawing, layerState)
+			});
+		} else {
+			paint.applyFillDrawing(drawing, layerState);
+		}
+	},
 	picker: function picker (paint, event) {
 		if (event == "remove") {
 			delete paint.picking;
@@ -2728,6 +3291,36 @@ Paint.prototype.drawFunctions = {
 			var textWidth = hiddenContext.measureText(drawing.text).width;
 
 			tiledCanvas.drawingRegion(drawing.x, drawing.y - drawing.size, drawing.x + textWidth, drawing.y, drawing.size);
+			tiledCanvas.executeNoRedraw();
+		}
+	},
+	fill: function (context, drawing, tiledCanvas) {
+		if (!drawing || !Array.isArray(drawing.rects) || !drawing.rects.length) return;
+
+		var color = drawing.color && typeof drawing.color.toRgbString === "function" ? drawing.color : tinycolor(drawing.color);
+		var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+		var drew = false;
+
+		context.save();
+		if (drawing.behind) context.globalCompositeOperation = "destination-over";
+		context.fillStyle = color.toRgbString();
+		for (var k = 0; k < drawing.rects.length; k++) {
+			var rect = drawing.rects[k];
+			if (!Array.isArray(rect) || rect.length < 4) continue;
+			var x = rect[0], y = rect[1], width = rect[2], height = rect[3];
+			if (typeof x !== "number" || typeof y !== "number" || typeof width !== "number" || typeof height !== "number") continue;
+			if (width <= 0 || height <= 0) continue;
+			context.fillRect(x, y, width, height);
+			minX = Math.min(minX, x);
+			minY = Math.min(minY, y);
+			maxX = Math.max(maxX, x + width - 1);
+			maxY = Math.max(maxY, y + height - 1);
+			drew = true;
+		}
+		context.restore();
+
+		if (drew && tiledCanvas) {
+			tiledCanvas.drawingRegion(minX, minY, maxX, maxY, 0);
 			tiledCanvas.executeNoRedraw();
 		}
 	}
