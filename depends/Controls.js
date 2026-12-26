@@ -11,7 +11,7 @@ function Controls (container, controls) {
 Controls.prototype.buildControls = function buildControls () {
 	// Empty the container
 	while (this.container.firstChild) {
-		this.container.removeChild(container.firstChild);
+		this.container.removeChild(this.container.firstChild);
 	}
 
 	// Create each controler from its definition
@@ -24,6 +24,39 @@ Controls.prototype.buildControls = function buildControls () {
 			control.executeAfterAppend();
 		}
 	}
+};
+
+// Adds a single control at runtime. Optionally insert it before another named control.
+Controls.prototype.addControl = function addControl (control, beforeName) {
+	if (!control || !control.name || this.byName[control.name]) return null;
+
+	var built = this.createControl(control);
+	if (!built || !built.containerAppend) return null;
+
+	var insertIndex = this.controls.length;
+	var beforeControl = null;
+	if (beforeName) {
+		for (var k = 0; k < this.controls.length; k++) {
+			if (this.controls[k].name === beforeName) {
+				insertIndex = k;
+				beforeControl = this.byName[beforeName];
+				break;
+			}
+		}
+	}
+
+	if (beforeControl && beforeControl.containerAppend && beforeControl.containerAppend.parentNode === this.container) {
+		this.container.insertBefore(built.containerAppend, beforeControl.containerAppend);
+	} else {
+		this.container.appendChild(built.containerAppend);
+	}
+	this.controls.splice(insertIndex, 0, control);
+	this.byName[control.name] = built;
+
+	if (typeof built.executeAfterAppend == "function") {
+		built.executeAfterAppend();
+	}
+	return built;
 };
 
 // CreateControl calls the constructor for the given control

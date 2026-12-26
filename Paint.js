@@ -31,6 +31,17 @@ function Paint (container, settings) {
 	this.controlContainer = container.appendChild(document.createElement("div"));
 	this.controlContainer.className = "control-container";
 	this.controls = new Controls(this.controlContainer, this.createControlArray());
+	this.hiddenControls = {};
+	if (Array.isArray(this.settings.customControls)) {
+		for (var customControlIndex = 0; customControlIndex < this.settings.customControls.length; customControlIndex++) {
+			this.addControl(this.settings.customControls[customControlIndex]);
+		}
+	}
+	if (Array.isArray(this.settings.hiddenControls)) {
+		for (var hiddenControlIndex = 0; hiddenControlIndex < this.settings.hiddenControls.length; hiddenControlIndex++) {
+			this.setControlVisible(this.settings.hiddenControls[hiddenControlIndex], false);
+		}
+	}
 	this.syncTextRotationControl();
 
 	this.addCoordDom(container);
@@ -98,7 +109,9 @@ Paint.prototype.defaultSettings = {
 	showGrid: false,
 	gridSize: 50,
 	gridColor: "rgba(0, 0, 0, 0.25)",
-	gridLineWidth: 1
+	gridLineWidth: 1,
+	hiddenControls: [],
+	customControls: []
 };
 
 Paint.prototype.defaultShortcuts = [
@@ -1007,6 +1020,12 @@ Paint.prototype.clear = function clear () {
 	if (this.movePlacement) this.cancelMovePlacement();
 	if (this.imagePlacement) this.cancelImagePlacement();
 	if (this.curvePoints) this.cancelCurveTool();
+	if (this.sprayState) {
+		clearInterval(this.sprayState.timer);
+		delete this.sprayState;
+	}
+	delete this.blendState;
+	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
 	for (var k = 0; k < this.layerOrder.length; k++) {
 		var state = this.layerStates[this.layerOrder[k]];
 		if (!state) continue;
@@ -1021,6 +1040,7 @@ Paint.prototype.clear = function clear () {
 
 	this.paths = {};
 	this.localUserPaths = [];
+	this.localDrawings = [];
 	this.publicdrawings = [];
 
 	this.redrawPaths();
@@ -3448,12 +3468,51 @@ Paint.prototype.changeTool = function changeTool (tool) {
 
 	var textRotationControl = this.controls.byName["text-rotation"];
 	if (textRotationControl && textRotationControl.containerAppend) {
-		textRotationControl.containerAppend.style.display = tool === "text" ? "" : "none";
+		this.updateControlVisibility("text-rotation");
 	}
 
 	this.controls.byName[tool].input.classList.add("paint-selected-tool");
 	this.exectool("setup");
 	this.dispatchEvent({ type: "cursorstatechange" });
+};
+
+Paint.prototype.isControlVisible = function isControlVisible (name) {
+	return !(this.hiddenControls && this.hiddenControls[name]);
+};
+
+Paint.prototype.updateControlVisibility = function updateControlVisibility (name) {
+	var control = this.controls && this.controls.byName && this.controls.byName[name];
+	if (!control || !control.containerAppend) return;
+
+	var visible = this.isControlVisible(name);
+	if (name === "text-rotation") visible = visible && this.current_tool === "text";
+
+	var element = control.containerAppend;
+	var next = element.nextSibling;
+	if (next && next.classList && next.classList.contains("sp-replacer")) {
+		// Spectrum hides the original color input and inserts a replacer next to it.
+		next.style.display = visible ? "" : "none";
+		return;
+	}
+	if (element.style) element.style.display = visible ? "" : "none";
+};
+
+Paint.prototype.setControlVisible = function setControlVisible (name, visible) {
+	if (!this.controls || !this.controls.byName || !this.controls.byName[name]) return false;
+	this.hiddenControls = this.hiddenControls || {};
+	if (visible) delete this.hiddenControls[name];
+	else this.hiddenControls[name] = true;
+	this.updateControlVisibility(name);
+	return true;
+};
+
+Paint.prototype.addControl = function addControl (control, beforeName) {
+	if (!this.controls || !control || !control.name) return false;
+	var built = this.controls.addControl(control, beforeName || control.before);
+	if (!built) return false;
+	this.hiddenControls = this.hiddenControls || {};
+	this.updateControlVisibility(control.name);
+	return true;
 };
 
 Paint.prototype._changeColor = function _changeColor (color) {
@@ -5141,10 +5200,18 @@ Paint.prototype.drawFunctions = {
 
 Paint.prototype.utils = {
 	copy: function (object) {
-		// Returns a deep copy of the object
+		// Returns a deep copy of the object, preserving arrays and functions
+		if (Array.isArray(object)) {
+			var copiedArray = [];
+			for (var i = 0; i < object.length; i++) {
+				copiedArray[i] = (object[i] !== null && typeof object[i] == "object") ? this.copy(object[i]) : object[i];
+			}
+			return copiedArray;
+		}
+		if (object === null || typeof object != "object") return object;
 		var copied_object = {};
 		for (var key in object) {
-			if (typeof object[key] == "object") {
+			if (object[key] !== null && typeof object[key] == "object") {
 				copied_object[key] = this.copy(object[key]);
 			} else {
 				copied_object[key] = object[key];
@@ -5155,12 +5222,14 @@ Paint.prototype.utils = {
 	merge: function (targetobject, object) {
 		// All undefined keys from targetobject will be filled
 		// by those of object (goes deep)
-		if (typeof targetobject != "object") {
+		if (targetobject === null || typeof targetobject != "object") {
 			targetobject = {};
 		}
 
 		for (var key in object) {
-			if (typeof object[key] == "object") {
+			if (Array.isArray(object[key])) {
+				if (!Array.isArray(targetobject[key])) targetobject[key] = object[key].slice();
+			} else if (object[key] !== null && typeof object[key] == "object") {
 				targetobject[key] = this.merge(targetobject[key], object[key]);
 			} else if (typeof targetobject[key] == "undefined") {
 				targetobject[key] = object[key];

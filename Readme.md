@@ -51,6 +51,44 @@ var paint = new Paint(container, {
 
 The grid is a client-side view overlay and is not exported or sent to other users. Toggle it with the toolbar button, `paint.setGridVisible(true)` / `paint.toggleGrid()`, and change its spacing with `paint.setGridSize(50)`.
 
+Configurable toolbar
+====================
+
+The toolbar can be trimmed or extended without forking `createControlArray`:
+
+```js
+var paint = new Paint(container, {
+	// Hide built-in controls by name (they stay available through the API/shortcuts)
+	hiddenControls: ["importimage", "select", "tool-color"],
+	// Append custom controls (same definitions that Controls accepts)
+	customControls: [{
+		name: "save",
+		type: "button",
+		text: "Save PNG",
+		title: "Download the current view as a PNG",
+		action: function () {
+			paint.saveImage("drawing.png");
+		}
+	}]
+});
+```
+
+Runtime helpers:
+
+```js
+paint.addControl(controlDefinition);                // Append a control
+paint.addControl(controlDefinition, "undo");        // Insert before a named control
+paint.setControlVisible("importimage", false);      // Hide / show any control
+paint.setControlVisible("importimage", true);
+paint.isControlVisible("importimage");
+```
+
+- Control types are the built-in `Controls` types: `button`, `integer`, `text`, `color`, and `gradient`. A custom control can also set `before: "control-name"` instead of passing the second argument to `addControl`.
+- `addControl` returns `false` for missing/duplicate names; names must be unique.
+- Hidden controls remain in `paint.controls.byName`, so they can be shown again or used programmatically. The `text-rotation` control is additionally hidden unless the Text tool is active.
+- The demo's **Save PNG**, **Clear**, and layer panel are built on these public APIs rather than core toolbar entries.
+- Color controls hide/show their Spectrum replacer together with the original input.
+
 Now you can bind to events:
 
 ```js
