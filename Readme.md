@@ -162,7 +162,7 @@ Text:
 }
 ```
 
-Text rotation can be changed with `paint.setTextRotation(degrees)` or the `textRotation` setting. It applies to new text drawings and is stored on the drawing so all clients render it the same way.
+Text rotation can be changed with `paint.setTextRotation(degrees)` or the `textRotation` setting. With the text tool active, the toolbar shows a **Text angle** control (slider with -/+ buttons); it is hidden for other tools so it does not clutter the toolbar. The angle applies to new text drawings and is stored on the drawing so all clients render it the same way, and the live preview updates as you change it.
 
 Blend (smudge):
 

@@ -35,6 +35,40 @@
 	display:inline-block;
 }
 
+.control-integer.text-rotation {
+	display:inline-flex;
+	align-items:center;
+}
+
+.control-integer.text-rotation::before {
+	content:"Text angle";
+	order:0;
+	margin-right:4px;
+	font-size:12px;
+	color:#333;
+	white-space:nowrap;
+}
+
+.control-integer.text-rotation > .control-button:nth-child(2) {
+	order:1;
+}
+
+.control-integer.text-rotation > .control-integer-input {
+	order:2;
+	width:90px;
+	margin:0 2px;
+}
+
+.control-integer.text-rotation > .control-integer-output {
+	position:static;
+	order:3;
+	width:34px;
+}
+
+.control-integer.text-rotation > .control-button:nth-child(4) {
+	order:4;
+}
+
 .control-container {
 	position:relative;
 	z-index:100;
