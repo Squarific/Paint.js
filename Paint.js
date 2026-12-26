@@ -723,8 +723,15 @@ Paint.prototype.keydown = function keydown (event) {
 			this.altPressed = true;
 		}
 
-		if (event.ctrlKey && event.keyCode == 90) {
-			this.undo();
+		if (event.ctrlKey && key == 89) {
+			this.redo();
+			event.preventDefault();
+		} else if (event.ctrlKey && key == 90) {
+			if (event.shiftKey) {
+				this.redo();
+			} else {
+				this.undo();
+			}
 			event.preventDefault();
 		}
 	}
@@ -1067,6 +1074,16 @@ Paint.prototype.undo = function undo () {
 	this.dispatchEvent({
 		type: "undo"
 	});
+};
+
+Paint.prototype.redo = function redo () {
+	this.dispatchEvent({
+		type: "redo"
+	});
+};
+
+Paint.prototype.redodrawings = function redodrawings (socketid, drawing) {
+	this.addPublicDrawing(drawing);
 };
 
 Paint.prototype.addPath = function addPath (id, props) {
@@ -1442,6 +1459,12 @@ Paint.prototype.createControlArray = function createControlArray () {
 		image: "images/icons/undo.png",
 		title: "Undo drawing",
 		action: this.undo.bind(this)
+	}, {
+		name: "redo",
+		type: "button",
+		image: "images/icons/redo.png",
+		title: "Redo drawing",
+		action: this.redo.bind(this)
 	}, /*{
 		name: "block",
 		type: "button",
