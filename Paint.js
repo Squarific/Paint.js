@@ -44,6 +44,7 @@ function Paint (container, settings) {
 	this.localUserPaths = [];
 	this.patchImages = {};
 	this.movePlacement = null;
+	this.imagePlacement = null;
 
 	// Drawings that have not yet finalized
 	// The server still has to write them to image
@@ -81,6 +82,9 @@ Paint.prototype.FILL_WARNING_THRESHOLD = 50000;
 Paint.prototype.FILL_MAX_RECTS = 20000;
 Paint.prototype.MOVE_MAX_PIXELS = 500000;
 Paint.prototype.MOVE_MAX_IMAGE_CHARS = 4000000;
+Paint.prototype.IMAGE_IMPORT_MAX_PIXELS = 500000;
+Paint.prototype.IMAGE_IMPORT_MAX_IMAGE_CHARS = 4000000;
+Paint.prototype.IMAGE_IMPORT_INITIAL_SIZE = 256;
 
 Paint.prototype.defaultSettings = {
 	maxSize: 100,
@@ -522,6 +526,7 @@ Paint.prototype.setActiveLayer = function setActiveLayer (layerId) {
 	var id = parseInt(layerId, 10);
 	if (isNaN(id) || !this.layerStates[id]) return false;
 	if (this.activeLayerId !== id && this.movePlacement) this.cancelMovePlacement();
+	if (this.activeLayerId !== id && this.imagePlacement) this.cancelImagePlacement();
 	this.activeLayerId = id;
 	return true;
 };
@@ -774,6 +779,7 @@ Paint.prototype.newCanvasOnTop = function newCanvasOnTop (name) {
 // Resets the paint (background, position, paths, ...)
 Paint.prototype.clear = function clear () {
 	if (this.movePlacement) this.cancelMovePlacement();
+	if (this.imagePlacement) this.cancelImagePlacement();
 	for (var k = 0; k < this.layerOrder.length; k++) {
 		var state = this.layerStates[this.layerOrder[k]];
 		if (!state) continue;
@@ -900,8 +906,9 @@ Paint.prototype.keypress = function keypress (event) {
 Paint.prototype.keydown = function keydown (event) {
 	var key = event.keyCode || event.which;
 
-	if (this.movePlacement && key == 27) {
-		this.cancelMovePlacement();
+	if ((this.movePlacement || this.imagePlacement) && key == 27) {
+		if (this.movePlacement) this.cancelMovePlacement();
+		if (this.imagePlacement) this.cancelImagePlacement();
 		event.preventDefault();
 		return;
 	}
@@ -1916,6 +1923,7 @@ Paint.prototype.renderLayerRectToCanvas = function renderLayerRectToCanvas (stat
 
 Paint.prototype.startMovePlacement = function startMovePlacement (from, to, mode) {
 	if (this.movePlacement) this.cancelMovePlacement();
+	if (this.imagePlacement) this.cancelImagePlacement();
 	if (!from || !to || (mode !== "move" && mode !== "copy")) return false;
 
 	var state = this.getActiveLayerState();
@@ -2107,6 +2115,288 @@ Paint.prototype.drawMoveDrawing = function drawMoveDrawing (context, drawing, ti
 
 	if (drew && tiledCanvas) {
 		tiledCanvas.drawingRegion(minX, minY, maxX, maxY, 0);
+		tiledCanvas.executeNoRedraw();
+	}
+};
+
+Paint.prototype.openImageImport = function openImageImport () {
+	if (this.imagePlacement) this.cancelImagePlacement();
+	this.dispatchEvent({ type: "importimage" });
+};
+
+Paint.prototype.loadImportedImageFile = function loadImportedImageFile (file, callback) {
+	if (!file) {
+		callback("No image selected.");
+		return;
+	}
+	if (!file.type || file.type.indexOf("image/") !== 0) {
+		callback("Please choose an image file.");
+		return;
+	}
+	if (file.size > 10 * 1024 * 1024) {
+		callback("This image file is too large to import.");
+		return;
+	}
+
+	var paint = this;
+	var reader = new FileReader();
+	reader.onload = function () {
+		var image = new Image();
+		image.onload = function () {
+			paint.normalizeImportedImage(image, callback);
+		};
+		image.onerror = function () {
+			callback("Could not load the selected image.");
+		};
+		image.src = reader.result;
+	};
+	reader.onerror = function () {
+		callback("Could not read the selected image file.");
+	};
+	reader.readAsDataURL(file);
+};
+
+Paint.prototype.normalizeImportedImage = function normalizeImportedImage (image, callback) {
+	var sourceWidth = image.naturalWidth || image.width;
+	var sourceHeight = image.naturalHeight || image.height;
+	if (!sourceWidth || !sourceHeight) {
+		callback("The image has invalid dimensions.");
+		return;
+	}
+
+	var maxPixels = this.IMAGE_IMPORT_MAX_PIXELS;
+	var scale = Math.min(1, Math.sqrt(maxPixels / (sourceWidth * sourceHeight)));
+	var width = Math.max(1, Math.floor(sourceWidth * scale));
+	var height = Math.max(1, Math.floor(sourceHeight * scale));
+	while (width * height > maxPixels) {
+		if (width >= height) width--;
+		else height--;
+	}
+
+	var canvas = document.createElement("canvas");
+	canvas.width = width;
+	canvas.height = height;
+	var ctx = canvas.getContext("2d");
+	ctx.imageSmoothingEnabled = true;
+	if ("imageSmoothingQuality" in ctx) ctx.imageSmoothingQuality = "high";
+	ctx.drawImage(image, 0, 0, width, height);
+
+	var dataUrl;
+	try {
+		dataUrl = canvas.toDataURL("image/png");
+	} catch (e) {
+		callback("Could not read the image data. The image source may be blocked by cross-origin restrictions.");
+		return;
+	}
+	if (dataUrl.length > this.IMAGE_IMPORT_MAX_IMAGE_CHARS) {
+		callback("This image is too complex or too large to import.");
+		return;
+	}
+
+	this.registerPatchCanvas(dataUrl, canvas);
+	callback(null, { image: dataUrl, width: width, height: height });
+};
+
+Paint.prototype.startImagePlacement = function startImagePlacement (dataUrl, sourceWidth, sourceHeight) {
+	if (this.movePlacement) this.cancelMovePlacement();
+	if (this.imagePlacement) this.cancelImagePlacement();
+
+	var state = this.getActiveLayerState();
+	if (!state) return false;
+	if (!this.isActiveLayerVisible()) {
+		this.dispatchEvent({ type: "imageerror", message: "This layer is hidden. Show it or choose another layer to import onto." });
+		return false;
+	}
+	if (!dataUrl || !sourceWidth || !sourceHeight) return false;
+
+	var aspect = sourceWidth / sourceHeight;
+	var initialScale = Math.min(1, this.IMAGE_IMPORT_INITIAL_SIZE / Math.max(sourceWidth, sourceHeight));
+	var width = Math.max(1, Math.round(sourceWidth * initialScale));
+	var height = Math.max(1, Math.round(width / aspect));
+
+	var view = state.public;
+	var centerX = view.leftTopX + view.canvas.width / 2 / view.zoom;
+	var centerY = view.leftTopY + view.canvas.height / 2 / view.zoom;
+
+	this.imagePlacement = {
+		image: dataUrl,
+		sourceWidth: sourceWidth,
+		sourceHeight: sourceHeight,
+		aspect: aspect,
+		state: state,
+		layerId: this.activeLayerId,
+		phase: "place",
+		anchorX: Math.round(centerX - width / 2),
+		anchorY: Math.round(centerY - height / 2),
+		previewX: Math.round(centerX - width / 2),
+		previewY: Math.round(centerY - height / 2),
+		width: width,
+		height: height,
+		pointerDown: false
+	};
+	this.effectsCanvas.style.cursor = "crosshair";
+	this.drawImagePlacementPreview();
+	return true;
+};
+
+Paint.prototype.drawImagePlacementPreview = function drawImagePlacementPreview () {
+	var placement = this.imagePlacement;
+	if (!placement) return;
+
+	var ctx = this.effectsCanvasCtx;
+	ctx.clearRect(0, 0, ctx.canvas.width, ctx.canvas.height);
+
+	var image = this.getPatchImage(placement.image);
+	var view = placement.state.public;
+	var zoom = view.zoom;
+	var worldX = placement.phase === "place" ? placement.previewX : placement.anchorX;
+	var worldY = placement.phase === "place" ? placement.previewY : placement.anchorY;
+	var x = (worldX - view.leftTopX) * zoom;
+	var y = (worldY - view.leftTopY) * zoom;
+	var width = placement.width * zoom;
+	var height = placement.height * zoom;
+
+	ctx.save();
+	if (typeof ctx.setLineDash === "function") ctx.setLineDash([5, 4]);
+	ctx.lineWidth = 2;
+	ctx.strokeStyle = "#456789";
+	if (image) {
+		ctx.globalAlpha = 0.75;
+		ctx.imageSmoothingEnabled = true;
+		ctx.drawImage(image, x, y, width, height);
+		ctx.globalAlpha = 1;
+	}
+	ctx.strokeRect(x + 0.5, y + 0.5, width, height);
+	ctx.restore();
+};
+
+Paint.prototype.getPlacementWorldCoords = function getPlacementWorldCoords (event, state) {
+	var targetCoords = this.getCoords(event);
+	var scaledCoords = this.scaledCoords(targetCoords, event);
+	var view = state.public;
+	return [
+		view.leftTopX + scaledCoords[0] / view.zoom,
+		view.leftTopY + scaledCoords[1] / view.zoom
+	];
+};
+
+Paint.prototype.updateImagePlacementSize = function updateImagePlacementSize (worldCoords) {
+	var placement = this.imagePlacement;
+	if (!placement) return;
+
+	var dx = worldCoords[0] - placement.anchorX;
+	var dy = worldCoords[1] - placement.anchorY;
+	var width = Math.max(1, Math.round(Math.max(Math.abs(dx), Math.abs(dy) * placement.aspect)));
+	var height = Math.max(1, Math.round(width / placement.aspect));
+	var maxPixels = this.IMAGE_IMPORT_MAX_PIXELS;
+
+	if (width > maxPixels || height > maxPixels || width * height > maxPixels) {
+		var scale = Math.sqrt(maxPixels / (width * height));
+		width = Math.max(1, Math.floor(width * scale));
+		height = Math.max(1, Math.floor(height * scale));
+		while (width * height > maxPixels) {
+			if (width >= height) width--;
+			else height--;
+		}
+	}
+
+	placement.width = Math.max(1, width);
+	placement.height = Math.max(1, height);
+};
+
+Paint.prototype.handleImagePlacementEvent = function handleImagePlacementEvent (event) {
+	var placement = this.imagePlacement;
+	if (!placement || !event || typeof event !== "object") return;
+
+	if (event.type === "mousedown" && event.button === 2) {
+		this.cancelImagePlacement();
+		return;
+	}
+
+	if (event.type === "mousemove" || event.type === "touchmove") {
+		var worldCoords = this.getPlacementWorldCoords(event, placement.state);
+		if (placement.phase === "place") {
+			placement.previewX = Math.round(worldCoords[0]);
+			placement.previewY = Math.round(worldCoords[1]);
+		} else {
+			this.updateImagePlacementSize(worldCoords);
+		}
+		this.drawImagePlacementPreview();
+		return;
+	}
+
+	if (event.type === "mousedown" || event.type === "touchstart") {
+		if (event.type === "mousedown" && event.button !== 0) return;
+		if (placement.phase === "place") {
+			var anchor = this.getPlacementWorldCoords(event, placement.state);
+			placement.anchorX = Math.round(anchor[0]);
+			placement.anchorY = Math.round(anchor[1]);
+			placement.previewX = placement.anchorX;
+			placement.previewY = placement.anchorY;
+			placement.phase = "size";
+			placement.pointerDown = false;
+			this.drawImagePlacementPreview();
+		} else {
+			placement.pointerDown = true;
+		}
+		return;
+	}
+
+	if (event.type === "mouseup" || event.type === "touchend") {
+		if (placement.phase === "size" && placement.pointerDown) {
+			this.finishImagePlacement();
+		}
+		return;
+	}
+};
+
+Paint.prototype.finishImagePlacement = function finishImagePlacement () {
+	var placement = this.imagePlacement;
+	if (!placement) return;
+
+	var drawing = {
+		type: "image",
+		image: placement.image,
+		x: placement.anchorX,
+		y: placement.anchorY,
+		width: placement.width,
+		height: placement.height,
+		pixelCount: placement.width * placement.height,
+		layer: placement.layerId,
+		size: 0
+	};
+
+	this.imagePlacement = null;
+	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
+	this.effectsCanvas.style.cursor = "";
+	this.addUserDrawing(drawing);
+};
+
+Paint.prototype.cancelImagePlacement = function cancelImagePlacement () {
+	if (!this.imagePlacement) return;
+	this.imagePlacement = null;
+	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
+	this.effectsCanvas.style.cursor = "";
+};
+
+Paint.prototype.drawImageDrawing = function drawImageDrawing (context, drawing, tiledCanvas) {
+	if (!drawing || !drawing.image) return;
+	if (typeof drawing.x !== "number" || typeof drawing.y !== "number" ||
+	    typeof drawing.width !== "number" || typeof drawing.height !== "number" ||
+	    drawing.width <= 0 || drawing.height <= 0) return;
+
+	var image = this.getPatchImage(drawing.image, function () {
+		this.redrawPublicDrawings();
+	}.bind(this));
+	if (!image) return;
+
+	context.save();
+	context.imageSmoothingEnabled = true;
+	context.drawImage(image, drawing.x, drawing.y, drawing.width, drawing.height);
+	context.restore();
+
+	if (tiledCanvas) {
+		tiledCanvas.drawingRegion(drawing.x, drawing.y, drawing.x + drawing.width - 1, drawing.y + drawing.height - 1, 0);
 		tiledCanvas.executeNoRedraw();
 	}
 };
@@ -2591,6 +2881,11 @@ Paint.prototype.exectool = function exectool (event) {
 	if (event && typeof event.preventDefault == "function")
 		event.preventDefault();
 
+	if (this.imagePlacement && event && typeof event === "object") {
+		this.handleImagePlacementEvent(event);
+		return;
+	}
+
 	if (this.movePlacement && event && typeof event === "object") {
 		if (event.type === "mousedown" && event.button === 2) {
 			this.cancelMovePlacement();
@@ -2675,6 +2970,7 @@ Paint.prototype.exectool = function exectool (event) {
 
 Paint.prototype.changeTool = function changeTool (tool) {
 	if (this.movePlacement) this.cancelMovePlacement();
+	if (this.imagePlacement) this.cancelImagePlacement();
 	if (this.disableDrawing && this.isDrawingTool(tool)) tool = "grab";
 	this.exectool("remove");
 	this.current_tool = tool;
@@ -2766,6 +3062,12 @@ Paint.prototype.createControlArray = function createControlArray () {
 		title: "Change tool to fill",
 		value: "fill",
 		action: this.changeTool.bind(this)
+	}, {
+		name: "importimage",
+		type: "button",
+		image: "images/icons/importimage.png",
+		title: "Import an image",
+		action: this.openImageImport.bind(this)
 	}, {
 		name: "text",
 		type: "button",
@@ -3687,6 +3989,9 @@ Paint.prototype.drawFunctions = {
 	},
 	move: function (context, drawing, tiledCanvas) {
 		this.drawMoveDrawing(context, drawing, tiledCanvas);
+	},
+	image: function (context, drawing, tiledCanvas) {
+		this.drawImageDrawing(context, drawing, tiledCanvas);
 	}
 };
 
