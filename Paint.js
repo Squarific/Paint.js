@@ -3687,11 +3687,22 @@ Paint.prototype.tools = {
 		if (event == "remove") {
 			delete paint.lastZoomPoint;
 			delete paint.lastZoomPointDelta;
+			delete paint.lastZoomStart;
+			delete paint.lastZoomDragged;
 			paint.effectsCanvas.style.cursor = "";
 
 			if (typeof paint.effectsCanvasCtx.setLineDash == "function")
 				paint.effectsCanvasCtx.setLineDash([]);
 
+			return;
+		}
+
+		if (event && event.type == "mouseleave") {
+			delete paint.lastZoomPoint;
+			delete paint.lastZoomPointDelta;
+			delete paint.lastZoomStart;
+			delete paint.lastZoomDragged;
+			paint.effectsCanvasCtx.clearRect(0, 0, paint.effectsCanvas.width, paint.effectsCanvas.height);
 			return;
 		}
 
@@ -3705,14 +3716,38 @@ Paint.prototype.tools = {
 			paint.lastTargetZoomPoint = targetCoords;
 			paint.lastZoomPoint = scaledCoords;
 			paint.lastZoomPointDelta = scaledCoords;
+			paint.lastZoomStart = {
+				x: targetCoords[0],
+				y: targetCoords[1],
+				scaledX: scaledCoords[0],
+				scaledY: scaledCoords[1],
+				zoomOut: event.button === 2 || !!event.altKey
+			};
+			paint.lastZoomDragged = false;
 		}
 
-		if (event.type == "mouseup" || event.type == "touchend") {
+		if ((event.type == "mouseup" || event.type == "touchend") && paint.lastZoomPoint) {
+			// A press without dragging zooms in on the clicked point.
+			// Right click or alt+click zooms out.
+			if (paint.lastZoomStart && !paint.lastZoomDragged) {
+				var clickFactor = paint.ZOOM_STEP || 1.2;
+				var clickZoom = paint.lastZoomStart.zoomOut ? (1 / clickFactor) : clickFactor;
+				paint.zoomToPoint(paint.public.zoom * clickZoom, paint.lastZoomStart.scaledX, paint.lastZoomStart.scaledY);
+			}
 			delete paint.lastZoomPoint;
 			delete paint.lastZoomPointDelta;
+			delete paint.lastZoomStart;
+			delete paint.lastZoomDragged;
 		}
 
 		if ((event.type == "mousemove" || event.type == "touchmove") && paint.lastZoomPoint) {
+			if (!paint.lastZoomDragged && paint.lastZoomStart) {
+				var moveX = targetCoords[0] - paint.lastZoomStart.x;
+				var moveY = targetCoords[1] - paint.lastZoomStart.y;
+				if (Math.sqrt(moveX * moveX + moveY * moveY) < 4) return;
+				paint.lastZoomDragged = true;
+			}
+
 			paint.effectsCanvasCtx.clearRect(0, 0, paint.effectsCanvas.width, paint.effectsCanvas.height);
 			
 			var x1 = scaledCoords[0];
