@@ -17,6 +17,14 @@
 	text-align:center;
 }
 
+.control-button.paint-toggle-active {
+	background:rgb(190, 190, 190);
+}
+
+.control-button.paint-toggle-active:hover {
+	background:rgb(180, 180, 180);
+}
+
 .control-button img {
 	width:25px;
 	height:25px;

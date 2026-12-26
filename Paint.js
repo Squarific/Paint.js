@@ -33,6 +33,7 @@ function Paint (container, settings) {
 	this.controls = new Controls(this.controlContainer, this.createControlArray());
 
 	this.addCoordDom(container);
+	if (this.settings.showGrid) this.setGridVisible(true);
 
 	// Set tool values
 	this.changeTool("brush");
@@ -92,7 +93,11 @@ Paint.prototype.defaultSettings = {
 	maxSize: 100,
 	maxLineLength: 200,
 	brushSizeInput: "slider",
-	textRotation: 0
+	textRotation: 0,
+	showGrid: false,
+	gridSize: 50,
+	gridColor: "rgba(0, 0, 0, 0.25)",
+	gridLineWidth: 1
 };
 
 Paint.prototype.defaultShortcuts = [
@@ -322,6 +327,78 @@ Paint.prototype.redrawAll = function redrawAll () {
 
 	this.redrawPaths();
 	this.redrawFrames();
+	this.redrawGrid();
+};
+
+// Draws a client-side grid overlay; it is not part of the exported/synced image.
+Paint.prototype.redrawGrid = function redrawGrid () {
+	if (!this.gridCanvas || !this.gridContext) return;
+
+	var context = this.gridContext;
+	context.save();
+	context.setTransform(1, 0, 0, 1, 0, 0);
+	context.clearRect(0, 0, this.gridCanvas.width, this.gridCanvas.height);
+	context.restore();
+
+	if (!this.settings.showGrid) return;
+
+	var view = this.public;
+	if (!view) return;
+	var size = Number(this.settings.gridSize);
+	if (!isFinite(size) || size <= 0) return;
+
+	var zoom = view.zoom;
+	if (size * zoom < 4) return;
+	var left = view.leftTopX;
+	var top = view.leftTopY;
+	var width = this.gridCanvas.width;
+	var height = this.gridCanvas.height;
+
+	context.beginPath();
+	var firstX = Math.ceil(left / size) * size;
+	for (var worldX = firstX; worldX <= left + width / zoom; worldX += size) {
+		var screenX = Math.round((worldX - left) * zoom) + 0.5;
+		context.moveTo(screenX, 0);
+		context.lineTo(screenX, height);
+	}
+	var firstY = Math.ceil(top / size) * size;
+	for (var worldY = firstY; worldY <= top + height / zoom; worldY += size) {
+		var screenY = Math.round((worldY - top) * zoom) + 0.5;
+		context.moveTo(0, screenY);
+		context.lineTo(width, screenY);
+	}
+	context.strokeStyle = this.settings.gridColor || "rgba(0, 0, 0, 0.25)";
+	context.lineWidth = Number(this.settings.gridLineWidth) || 1;
+	context.stroke();
+};
+
+Paint.prototype.setGridVisible = function setGridVisible (visible) {
+	this.settings.showGrid = !!visible;
+	if (this.controls && this.controls.byName && this.controls.byName["toggle-grid"] && this.controls.byName["toggle-grid"].input) {
+		this.controls.byName["toggle-grid"].input.classList.toggle("paint-toggle-active", this.settings.showGrid);
+	}
+	this.redrawGrid();
+	this.dispatchEvent({
+		type: "gridchange",
+		visible: this.settings.showGrid,
+		size: this.settings.gridSize
+	});
+};
+
+Paint.prototype.toggleGrid = function toggleGrid () {
+	this.setGridVisible(!this.settings.showGrid);
+};
+
+Paint.prototype.setGridSize = function setGridSize (size) {
+	size = Number(size);
+	if (!isFinite(size) || size <= 0) return;
+	this.settings.gridSize = size;
+	this.redrawGrid();
+	this.dispatchEvent({
+		type: "gridchange",
+		visible: !!this.settings.showGrid,
+		size: this.settings.gridSize
+	});
 };
 
 Paint.prototype.setCaptype = function setCaptype (value) {
@@ -577,9 +654,14 @@ Paint.prototype.addCanvas = function addCanvas (container) {
 	// canvas.
 	this.lastCanvas = frameC;
 
+	// The grid is a client-side overlay between the frames and path previews
+	this.gridCanvas = this.newCanvasOnTop("grid");
+	this.gridContext = this.gridCanvas.getContext("2d");
+
 	// The paths are still being drawn, they are on top of everything else
 	this.pathCanvas = this.newCanvasOnTop("paths");
 	this.pathContext = this.pathCanvas.getContext("2d");
+	this.redrawGrid();
 };
 
 Object.defineProperty(Paint.prototype, "background", {
@@ -959,6 +1041,7 @@ Paint.prototype.goto = function goto (worldX, worldY) {
 
 	this.redrawPaths();
 	this.redrawFrames();
+	this.redrawGrid();
 	this.dispatchEvent({
 		type: "move",
 		leftTopX: worldX,
@@ -3516,6 +3599,12 @@ Paint.prototype.createControlArray = function createControlArray () {
 		title: "Zoom out",
 		value: 1 / 1.2,
 		action: this.zoom.bind(this)
+	}, {
+		name: "toggle-grid",
+		type: "button",
+		image: "images/icons/grid.svg",
+		title: "Toggle grid",
+		action: this.toggleGrid.bind(this)
 	}, {
 		name: "tool-color",
 		type: "color",

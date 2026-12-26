@@ -41,9 +41,15 @@ var paint = new Paint(container, {
 	maxSize: 100,                          // Maximum tool size
 	maxLineLength: 200,
 	brushSizeInput: "number",              // "slider" (default) or "number"
-	textRotation: 0                        // Text angle in degrees
+	textRotation: 0,                       // Text angle in degrees
+	showGrid: false,                       // Show a grid overlay
+	gridSize: 50,                          // Grid spacing in world units
+	gridColor: "rgba(0, 0, 0, 0.25)",
+	gridLineWidth: 1
 });
 ```
+
+The grid is a client-side view overlay and is not exported or sent to other users. Toggle it with the toolbar button, `paint.setGridVisible(true)` / `paint.toggleGrid()`, and change its spacing with `paint.setGridSize(50)`.
 
 Now you can bind to events:
 
