@@ -250,6 +250,28 @@ paint.redodrawings(drawingId, drawing);
 
 The demo in `demo.html` shows a local implementation for apps without a server: it tracks local drawings and paths, calls `paint.undodrawings(...)` for public paths, and removes/restores local drawings. Undo and redo requests are ignored (and return `false`) while a stroke or placement is in progress; the events return `true` when dispatched. Note that the undo button itself only works when the host app listens for the event, which is the intended design for networked apps.
 
+Saving images
+=============
+
+Paint can composite its visible layers into a single image:
+
+```js
+// Download the current viewport as a PNG and get its data URL
+var png = paint.saveImage("drawing.png");
+
+// Get a canvas of the current viewport instead
+var viewCanvas = paint.exportView(true);
+
+// Export a world-coordinate rectangle (from [x, y] to [x1, y1])
+var regionUrl = paint.exportImage([0, 0], [500, 300]);
+var regionCanvas = paint.exportImage([0, 0], [500, 300], true);
+
+// Add an existing canvas to the page / save it however you like
+document.body.appendChild(viewCanvas);
+```
+
+Exports include the visible `background`, `public`, and `local` layers in layer order. Hidden layers are skipped, and editor-only overlays such as the grid, path previews, selections, and effect canvas are not included. `exportImage` works in world units (one canvas pixel per world unit); `exportView` uses the current viewport bounds.
+
 Controls
 ========
 
