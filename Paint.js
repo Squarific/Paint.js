@@ -4088,7 +4088,8 @@ Paint.prototype.tools = {
 
 		if ((event.type == "mousedown" || event.type == "touchstart") && !state) {
 			if (event.type == "mousedown" && event.button !== 0) return;
-			var color = paint.current_color && typeof paint.current_color.toRgbString === "function" ? tinycolor(paint.current_color.toRgbString()) : tinycolor(paint.current_color || "#000000");
+			// tinycolor uses ARGB hex8 (alpha first); it round-trips alpha correctly in this codebase
+			var color = paint.current_color && typeof paint.current_color.toHex8String === "function" ? tinycolor(paint.current_color.toHex8String()) : tinycolor(paint.current_color || "#000000");
 			state = {
 				dabs: [],
 				size: paint.current_size,
