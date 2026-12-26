@@ -205,7 +205,7 @@ Controls.prototype.constructors.color = function createColorInput (control) {
 				showPalette: true,
 				maxSelectionSize: 32,
 				clickoutFiresChange: true,
-				localStorageKey: "anondraw.palette",
+				localStorageKey: "paintjs-palette",
 				move: function (color) {
 					control.action(color);
 				}

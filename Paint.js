@@ -1009,7 +1009,6 @@ Paint.prototype.changeToolSize = function changeToolSize (size, setinput) {
 
 Paint.prototype.setColor = function setColor (color) {
 	if (this.brushing) return;
-	console.log(this.brushing);
 	this._changeColor(color);
 	$(this.controls.byName["tool-color"].input).spectrum("set", this.current_color);
 };
@@ -1736,7 +1735,7 @@ Paint.prototype.tools = {
 				p2 = p3;
 			}
 			paint.anglething =  Math.atan2(p2.y - p1.y, p2.x - p1.x) * 180 / Math.PI;
-			paint.anglething -= anondraw.collab.paint.rotation;
+			paint.anglething -= paint.rotation;
 		}
 		
 		if ((event.type == "mousemove" || event.type == "touchmove") && paint.lastChangeRotationPoint) {
