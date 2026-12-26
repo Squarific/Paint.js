@@ -9,6 +9,12 @@
 	background:rgb(215, 215, 215);
 }
 
+.control-button img {
+	width:25px;
+	height:25px;
+	vertical-align:middle;
+}
+
 .control-integer {
 	display:inline-block;
 }
