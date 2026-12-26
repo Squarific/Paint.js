@@ -429,6 +429,45 @@ Paint.prototype.setLayerCanvasVisibility = function setLayerCanvasVisibility (st
 	}
 };
 
+Paint.prototype.observePointerPressure = function observePointerPressure (event) {
+	if (!event) return;
+	if (event.type === "pointerup" || event.type === "pointercancel") {
+		if (event.pointerType === "pen") {
+			this.pointerPressure = 0;
+			this.pointerType = "pen";
+		}
+		return;
+	}
+
+	if (event.pointerType === "pen") {
+		this.pointerType = "pen";
+		this.pointerPressure = (typeof event.pressure === "number" && isFinite(event.pressure)) ? event.pressure : 1;
+	} else if (event.type === "pointerdown") {
+		this.pointerType = event.pointerType || "mouse";
+		this.pointerPressure = 1;
+	}
+};
+
+Paint.prototype.getEventPressure = function getEventPressure (event) {
+	if (this.pointerType === "pen") {
+		var pressure = Number(this.pointerPressure);
+		if (isFinite(pressure)) return Math.max(0, Math.min(1, pressure));
+	}
+	if (event && event.pointerType === "pen" && typeof event.pressure === "number" && isFinite(event.pressure)) {
+		return Math.max(0, Math.min(1, event.pressure));
+	}
+	return 1;
+};
+
+Paint.prototype.createPathPoint = function createPathPoint (scaledCoords, pressure, includePressure) {
+	var point = [
+		Math.round((this.local.leftTopX + (scaledCoords[0] / this.local.zoom)) * this.PATH_PRECISION) / this.PATH_PRECISION,
+		Math.round((this.local.leftTopY + (scaledCoords[1] / this.local.zoom)) * this.PATH_PRECISION) / this.PATH_PRECISION
+	];
+	if (includePressure) point.push(Math.max(0, Math.min(1, pressure)));
+	return point;
+};
+
 Paint.prototype.addCanvas = function addCanvas (container) {
 	this.canvasArray = [];
 
@@ -467,6 +506,11 @@ Paint.prototype.addCanvas = function addCanvas (container) {
 	effectC.addEventListener("touchstart", this.exectool.bind(this));
 	effectC.addEventListener("touchmove", this.exectool.bind(this));
 	effectC.addEventListener("touchend", this.exectool.bind(this));
+
+	effectC.addEventListener("pointerdown", this.observePointerPressure.bind(this));
+	effectC.addEventListener("pointermove", this.observePointerPressure.bind(this));
+	effectC.addEventListener("pointerup", this.observePointerPressure.bind(this));
+	effectC.addEventListener("pointercancel", this.observePointerPressure.bind(this));
 
 	// Keep the frames and effect canvases together in the canvas list.
 	this.canvasArray.push(frameC);
@@ -683,7 +727,7 @@ Paint.prototype.forEachTiledCanvas = function forEachTiledCanvas (callback) {
 };
 
 Paint.prototype.isDrawingTool = function isDrawingTool (tool) {
-	return tool === "brush" || tool === "eraser" || tool === "fill" || tool === "line" || tool === "block" || tool === "text";
+	return tool === "brush" || tool === "pressure" || tool === "eraser" || tool === "fill" || tool === "line" || tool === "block" || tool === "text";
 };
 
 Paint.prototype.addCoordDom = function addCoordDom (container) {
@@ -2411,7 +2455,124 @@ Paint.prototype.drawImageDrawing = function drawImageDrawing (context, drawing, 
 	}
 };
 
+Paint.prototype.hasPressurePoints = function hasPressurePoints (path) {
+	if (!path || !path.points) return false;
+	for (var k = 0; k < path.points.length; k++) {
+		var point = path.points[k];
+		if (point && point.length > 2 && typeof point[2] === "number" && isFinite(point[2])) return true;
+	}
+	return false;
+};
+
+Paint.prototype.getPressurePointWidth = function getPressurePointWidth (path, point) {
+	var size = path && typeof path.size === "number" ? path.size : 1;
+	if (!point || point.length <= 2 || typeof point[2] !== "number" || !isFinite(point[2])) return Math.max(1, size);
+	var pressure = Math.max(0, Math.min(1, point[2]));
+	return Math.max(1, size * (0.1 + 0.9 * pressure));
+};
+
+Paint.prototype.getPathColorString = function getPathColorString (path) {
+	var color = path && path.color;
+	if (color && color.type === "gradient") {
+		color = color[0] ? color[0].color : "#000000";
+	}
+	if (color && typeof color.toRgbString === "function") return color.toRgbString();
+	return tinycolor(color || "#000000").toRgbString();
+};
+
+Paint.prototype.drawPressurePath = function drawPressurePath (ctx, path, transformPoint, widthScale) {
+	if (!path || !path.points || !path.points.length) return;
+
+	var renderPoints = [];
+	for (var k = 0; k < path.points.length; k++) {
+		var point = path.points[k];
+		if (!point || typeof point[0] !== "number" || typeof point[1] !== "number") continue;
+		var transformed = transformPoint(point);
+		renderPoints.push({
+			x: transformed[0],
+			y: transformed[1],
+			width: Math.max(1, this.getPressurePointWidth(path, point) * widthScale)
+		});
+	}
+	if (!renderPoints.length) return;
+
+	ctx.save();
+	if (path.erase) {
+		ctx.globalCompositeOperation = "destination-out";
+		ctx.fillStyle = "#000000";
+		ctx.strokeStyle = "#000000";
+	} else {
+		var color = this.getPathColorString(path);
+		ctx.fillStyle = color;
+		ctx.strokeStyle = color;
+	}
+	ctx.lineCap = "round";
+	ctx.lineJoin = "round";
+
+	if (renderPoints.length === 1) {
+		var only = renderPoints[0];
+		if (path.captype == "square") {
+			ctx.fillRect(only.x - only.width / 2, only.y - only.width / 2, only.width, only.width);
+		} else {
+			ctx.beginPath();
+			ctx.arc(only.x, only.y, only.width / 2, 0, 2 * Math.PI, false);
+			ctx.fill();
+		}
+		ctx.restore();
+		return;
+	}
+
+	var side1 = [];
+	var side2 = [];
+	for (var i = 0; i < renderPoints.length; i++) {
+		var prev = renderPoints[i - 1] || renderPoints[i];
+		var next = renderPoints[i + 1] || renderPoints[i];
+		var dx = next.x - prev.x;
+		var dy = next.y - prev.y;
+		var length = Math.sqrt(dx * dx + dy * dy);
+		if (length < 0.0001) {
+			dx = 1;
+			dy = 0;
+			length = 1;
+		}
+		var nx = -dy / length;
+		var ny = dx / length;
+		var half = renderPoints[i].width / 2;
+		side1.push([renderPoints[i].x - nx * half, renderPoints[i].y - ny * half]);
+		side2.push([renderPoints[i].x + nx * half, renderPoints[i].y + ny * half]);
+	}
+
+	ctx.beginPath();
+	ctx.moveTo(side1[0][0], side1[0][1]);
+	for (var s1 = 1; s1 < side1.length; s1++) {
+		ctx.lineTo(side1[s1][0], side1[s1][1]);
+	}
+	for (var s2 = side2.length - 1; s2 >= 0; s2--) {
+		ctx.lineTo(side2[s2][0], side2[s2][1]);
+	}
+	ctx.closePath();
+	for (var j = 0; j < renderPoints.length; j++) {
+		var pointRadius = renderPoints[j].width / 2;
+		ctx.moveTo(renderPoints[j].x + pointRadius, renderPoints[j].y);
+		ctx.arc(renderPoints[j].x, renderPoints[j].y, pointRadius, 0, 2 * Math.PI, false);
+	}
+	ctx.fill();
+	ctx.restore();
+};
+
 Paint.prototype.drawPathTiledCanvas = function drawPathTiledCanvas (path, ctx, tiledCanvas) {
+	if (this.hasPressurePoints(path)) {
+		var pressureBounds = this.getPathBounds(path);
+		if (!pressureBounds) return;
+		this.drawPressurePath(ctx, path, function (point) {
+			return [point[0], point[1] + this.FIX_CANVAS_PIXEL_SIZE];
+		}.bind(this), 1);
+		tiledCanvas.drawingRegion(pressureBounds.minX, pressureBounds.minY, pressureBounds.maxX, pressureBounds.maxY, path.size);
+		tiledCanvas.execute();
+		this.redrawFrames();
+		return;
+	}
+
 	if (path.points.length === 1) {
 		if (!path.erase) path.color = tinycolor(path.color);
 		var point = path.points[0];
@@ -2490,6 +2651,16 @@ Paint.prototype.drawPath = function drawPath (path, ctx, tiledCanvas) {
 
 	if (tiledCanvas) {
 		this.drawPathTiledCanvas(path, ctx, tiledCanvas);
+		return;
+	}
+
+	if (this.hasPressurePoints(path)) {
+		this.drawPressurePath(ctx, path, function (point) {
+			return [
+				(point[0] - this.public.leftTopX) * this.public.zoom,
+				(point[1] - this.public.leftTopY) * this.public.zoom + this.FIX_CANVAS_PIXEL_SIZE
+			];
+		}.bind(this), this.public.zoom);
 		return;
 	}
 
@@ -3081,6 +3252,13 @@ Paint.prototype.createControlArray = function createControlArray () {
 		value: "brush",
 		action: this.changeTool.bind(this)
 	}, {
+		name: "pressure",
+		type: "button",
+		image: "images/icons/pressurebrush.png",
+		title: "Change tool to pressure brush (reacts to pen pressure)",
+		value: "pressure",
+		action: this.changeTool.bind(this)
+	}, {
 		name: "eraser",
 		type: "button",
 		image: "images/icons/eraser.png",
@@ -3549,24 +3727,26 @@ Paint.prototype.tools = {
 	},
 	brush: function brush (paint, event, type) {
 		var isEraser = type === "eraser";
+		var isPressure = type === "pressure";
 		if (event == "remove") {
 			delete paint.lastMovePoint;
 			delete paint.lockcolor;
 			delete paint.brushing;
 			return;
 		}
+		if (event == "setup") return;
 
 		paint.lastMovePoint = paint.lastMovePoint || [0, 0];
 
 		// Get the coordinates relative to the canvas
 		var targetCoords = paint.getCoords(event);
 		var scaledCoords = paint.scaledCoords(targetCoords, event);
+		var pressure = isPressure ? paint.getEventPressure(event) : 1;
 
 		if (event.type == "mousedown" || event.type == "touchstart") {
 			paint.brushing = true;
             paint.addUserPath(paint.captype, isEraser);
-			paint.addUserPathPoint([Math.round((paint.local.leftTopX + (scaledCoords[0] / paint.local.zoom)) * paint.PATH_PRECISION) / paint.PATH_PRECISION,
-			                        Math.round((paint.local.leftTopY + (scaledCoords[1] / paint.local.zoom)) * paint.PATH_PRECISION) / paint.PATH_PRECISION]);
+			paint.addUserPathPoint(paint.createPathPoint(scaledCoords, pressure, isPressure));
 
 			// Clear the previous mouse dot
 			paint.effectsCanvasCtx.clearRect(paint.lastMovePoint[0] - paint.current_size * paint.local.zoom * 2, paint.lastMovePoint[1] - paint.current_size * paint.local.zoom * 2, paint.current_size * paint.local.zoom * 4, paint.current_size * paint.local.zoom * 4);
@@ -3620,10 +3800,12 @@ Paint.prototype.tools = {
 
 			// If the last brush point is set we are currently drawing
 			if (paint.brushing) {
-				paint.addUserPathPoint([Math.round((paint.local.leftTopX + (scaledCoords[0] / paint.local.zoom)) * paint.PATH_PRECISION) / paint.PATH_PRECISION,
-			                            Math.round((paint.local.leftTopY + (scaledCoords[1] / paint.local.zoom)) * paint.PATH_PRECISION) / paint.PATH_PRECISION]);
+				paint.addUserPathPoint(paint.createPathPoint(scaledCoords, pressure, isPressure));
 			}
 		}
+	},
+	pressure: function pressure (paint, event) {
+		this.brush(paint, event, "pressure");
 	},
 	eraser: function eraser (paint, event) {
 		this.brush(paint, event, "eraser");
