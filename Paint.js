@@ -3,6 +3,7 @@ function Paint (container, settings) {
 	this.settings = this.utils.merge(this.utils.copy(settings), this.defaultSettings);
 
 	this.container = container;
+	this.container.classList.add("paint-container");
 	this.boundingBoxList = [];
 
 	this.scale = [1, 1]; // Used for horizontal and vertical mirror

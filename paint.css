@@ -26,6 +26,10 @@
 }
 
 .paint-canvas-background {
+	background-image: none;
+}
+
+.paint-container {
 	background-image: url("images/transparent.png");
 }
 
