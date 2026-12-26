@@ -227,6 +227,29 @@ paint.removePath(id);              // Discard it
 paint.removePathPoint(id, point);  // Remove a single point
 ```
 
+Undo and redo
+=============
+
+`paint.undo()` and `paint.redo()` do not change layers directly. They dispatch `"undo"` and `"redo"` events so a networked app can ask its server first and update Paint when the server confirms:
+
+```js
+paint.addEventListener("undo", function () {
+	network.socket.emit("undo");
+});
+
+paint.addEventListener("redo", function () {
+	network.socket.emit("redo");
+});
+
+// When the server confirms an undo of a public drawing with this id:
+paint.undodrawings(drawingId, false);
+
+// When the server confirms a redo:
+paint.redodrawings(drawingId, drawing);
+```
+
+The demo in `demo.html` shows a local implementation for apps without a server: it tracks local drawings and paths, calls `paint.undodrawings(...)` for public paths, and removes/restores local drawings. Undo and redo requests are ignored (and return `false`) while a stroke or placement is in progress; the events return `true` when dispatched. Note that the undo button itself only works when the host app listens for the event, which is the intended design for networked apps.
+
 Controls
 ========
 
