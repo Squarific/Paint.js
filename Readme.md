@@ -172,6 +172,21 @@ Blend (smudge):
 
 The blend tool samples colors from the visible layers while dragging and stores every dab with its sampled color and alpha. The dabs are plain, bounded data so clients and a server renderer can replay the exact same smudge stroke.
 
+Spray:
+
+```js
+{
+	type: "spray",
+	x: int, y: int,             // First dab position
+	size: int,                  // Brush size
+	color: string,
+	layer: int,
+	dabs: [[x, y, radius], ...]
+}
+```
+
+The spray tool scatters small dots around the cursor while pressed. Dots are generated once (capped at 800 per stroke), stored in the drawing, and replayed identically on every client.
+
 Paths are used for freehand strokes, eraser strokes, pressure strokes and curves. They are drawn as connected points; a path with only one point is rendered as a dot. If any point has a pressure value, the stroke width follows the pressure at each point.
 
 Live paths
