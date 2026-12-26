@@ -735,7 +735,41 @@ Paint.prototype.forEachTiledCanvas = function forEachTiledCanvas (callback) {
 };
 
 Paint.prototype.isDrawingTool = function isDrawingTool (tool) {
-	return tool === "brush" || tool === "pressure" || tool === "eraser" || tool === "fill" || tool === "line" || tool === "curve" || tool === "block" || tool === "text";
+	return tool === "brush" || tool === "pressure" || tool === "eraser" || tool === "fill" || tool === "line" || tool === "curve" || tool === "block" || tool === "text" ||
+		tool === "stamp_ok" || tool === "stamp_up" || tool === "stamp_down" || tool === "stamp_smile";
+};
+
+Paint.prototype.stampGlyphs = {
+	ok: "\u2705",
+	up: "\uD83D\uDC4D",
+	down: "\uD83D\uDC4E",
+	smile: "\uD83D\uDE42"
+};
+
+Paint.prototype.placeStamp = function placeStamp (event, stamp) {
+	if (event == "remove") {
+		this.effectsCanvas.style.cursor = "";
+		return;
+	}
+	if (event == "setup") {
+		this.effectsCanvas.style.cursor = "copy";
+		return;
+	}
+	if (!event || typeof event !== "object" || !this.stampGlyphs[stamp]) return;
+	if (event.type !== "mousedown" && event.type !== "touchstart") return;
+	if (event.type === "mousedown" && event.button !== 0) return;
+
+	var targetCoords = this.getCoords(event);
+	var scaledCoords = this.scaledCoords(targetCoords, event);
+
+	this.addUserDrawing({
+		type: "stamp",
+		stamp: stamp,
+		x: Math.round(this.local.leftTopX + scaledCoords[0] / this.local.zoom),
+		y: Math.round(this.local.leftTopY + scaledCoords[1] / this.local.zoom),
+		size: this.current_size,
+		color: this.current_color
+	});
 };
 
 Paint.prototype.addCoordDom = function addCoordDom (container) {
@@ -3308,6 +3342,38 @@ Paint.prototype.createControlArray = function createControlArray () {
 		value: "fill",
 		action: this.changeTool.bind(this)
 	}, {
+		name: "stamp_ok",
+		type: "button",
+		classAppend: "stamp-button ",
+		text: "\u2705",
+		title: "Stamp a green OK",
+		value: "stamp_ok",
+		action: this.changeTool.bind(this)
+	}, {
+		name: "stamp_up",
+		type: "button",
+		classAppend: "stamp-button ",
+		text: "\uD83D\uDC4D",
+		title: "Stamp a thumbs up",
+		value: "stamp_up",
+		action: this.changeTool.bind(this)
+	}, {
+		name: "stamp_down",
+		type: "button",
+		classAppend: "stamp-button ",
+		text: "\uD83D\uDC4E",
+		title: "Stamp a thumbs down",
+		value: "stamp_down",
+		action: this.changeTool.bind(this)
+	}, {
+		name: "stamp_smile",
+		type: "button",
+		classAppend: "stamp-button ",
+		text: "\uD83D\uDE42",
+		title: "Stamp a smiley",
+		value: "stamp_smile",
+		action: this.changeTool.bind(this)
+	}, {
 		name: "importimage",
 		type: "button",
 		image: "images/icons/importimage.png",
@@ -3684,6 +3750,18 @@ Paint.prototype.finishCurveTool = function finishCurveTool () {
 
 // Tools, called on events
 Paint.prototype.tools = {
+	stamp_ok: function stampOk (paint, event) {
+		paint.placeStamp(event, "ok");
+	},
+	stamp_up: function stampUp (paint, event) {
+		paint.placeStamp(event, "up");
+	},
+	stamp_down: function stampDown (paint, event) {
+		paint.placeStamp(event, "down");
+	},
+	stamp_smile: function stampSmile (paint, event) {
+		paint.placeStamp(event, "smile");
+	},
 	zoom: function zoom (paint, event) {
 		if (event == "remove") {
 			delete paint.lastZoomPoint;
@@ -4481,6 +4559,27 @@ Paint.prototype.drawFunctions = {
 	},
 	image: function (context, drawing, tiledCanvas) {
 		this.drawImageDrawing(context, drawing, tiledCanvas);
+	},
+	stamp: function (context, drawing, tiledCanvas) {
+		var glyph = this.stampGlyphs[drawing.stamp];
+		if (!glyph) return;
+
+		var fontSize = Math.max(8, Number(drawing.size) * 4 || 20);
+		var color = drawing.color && typeof drawing.color.toRgbString === "function" ? drawing.color.toRgbString() : (drawing.color || "#000000");
+
+		context.save();
+		context.font = fontSize + 'px "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif';
+		context.textAlign = "center";
+		context.textBaseline = "middle";
+		context.fillStyle = color;
+		context.fillText(glyph, drawing.x, drawing.y);
+		context.restore();
+
+		if (tiledCanvas) {
+			var radius = fontSize * 0.6;
+			tiledCanvas.drawingRegion(drawing.x - radius, drawing.y - radius, drawing.x + radius, drawing.y + radius, 0);
+			tiledCanvas.executeNoRedraw();
+		}
 	}
 };
 

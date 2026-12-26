@@ -9,6 +9,14 @@
 	background:rgb(215, 215, 215);
 }
 
+.control-button.stamp-button {
+	font-family:"Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif;
+	font-size:20px;
+	line-height:25px;
+	min-width:25px;
+	text-align:center;
+}
+
 .control-button img {
 	width:25px;
 	height:25px;
