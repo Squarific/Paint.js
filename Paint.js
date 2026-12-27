@@ -3,10 +3,12 @@
 	this.settings = this.utils.merge(this.utils.copy(settings), this.defaultSettings);
 
 	this.container = container;
+	this.container.classList.add("paint-container");
 	this.boundingBoxList = [];
 
 	this.scale = [1, 1]; // Used for horizontal and vertical mirror
 	this.rotation = 0; // Rotation in degrees
+	this.textRotation = this.normalizeTextRotation(this.settings.textRotation);
 	
 	this.frames = []; // The frames that will be displayed
 	// Contains objects of the form: {leftTop: [0,0], width: 500, height: 100, shift: 200, opacity: 0.4}
@@ -29,8 +31,21 @@
 	this.controlContainer = container.appendChild(document.createElement("div"));
 	this.controlContainer.className = "control-container";
 	this.controls = new Controls(this.controlContainer, this.createControlArray());
+	this.hiddenControls = {};
+	if (Array.isArray(this.settings.customControls)) {
+		for (var customControlIndex = 0; customControlIndex < this.settings.customControls.length; customControlIndex++) {
+			this.addControl(this.settings.customControls[customControlIndex]);
+		}
+	}
+	if (Array.isArray(this.settings.hiddenControls)) {
+		for (var hiddenControlIndex = 0; hiddenControlIndex < this.settings.hiddenControls.length; hiddenControlIndex++) {
+			this.setControlVisible(this.settings.hiddenControls[hiddenControlIndex], false);
+		}
+	}
+	this.syncTextRotationControl();
 
 	this.addCoordDom(container);
+	if (this.settings.showGrid) this.setGridVisible(true);
 
 	// Set tool values
 	this.changeTool("brush");
@@ -94,13 +109,24 @@ Paint.prototype.IMAGE_IMPORT_INITIAL_SIZE = 256;
 
 Paint.prototype.defaultSettings = {
 	maxSize: 100,
-	maxLineLength: 200
+	maxLineLength: 200,
+	brushSizeInput: "slider",
+	textRotation: 0,
+	showGrid: false,
+	gridSize: 50,
+	gridColor: "rgba(0, 0, 0, 0.25)",
+	gridLineWidth: 1,
+	hiddenControls: [],
+	customControls: [],
+	shortcutStorageKey: "paintjs-keybindings"
 };
 
 Paint.prototype.defaultShortcuts = [
 	{ id: "brush", label: "Brush tool", key: 66 },
 	{ id: "eraser", label: "Eraser tool", key: 69 },
 	{ id: "fill", label: "Fill tool", key: 70 },
+	{ id: "blend", label: "Blend tool", key: 68 },
+	{ id: "spray", label: "Spray tool", key: 83 },
 	{ id: "grab", label: "Grab tool", key: 71 },
 	{ id: "line", label: "Line tool", key: 76 },
 	{ id: "curve", label: "Curve tool", key: 85 },
@@ -113,7 +139,11 @@ Paint.prototype.defaultShortcuts = [
 	{ id: "toggleAdvancedOptions", label: "Toggle advanced options", key: 65 }
 ];
 
-Paint.prototype.SHORTCUT_STORAGE_KEY = "anondraw-keybindings";
+Paint.prototype.SHORTCUT_STORAGE_KEY = "paintjs-keybindings";
+
+Paint.prototype.getShortcutStorageKey = function getShortcutStorageKey () {
+	return this.settings.shortcutStorageKey || this.SHORTCUT_STORAGE_KEY;
+};
 
 Paint.prototype.normalizeShortcutKey = function normalizeShortcutKey (key) {
 	key = parseInt(key, 10);
@@ -149,7 +179,7 @@ Paint.prototype.loadShortcuts = function loadShortcuts () {
 
 	var stored = null;
 	try {
-		var raw = localStorage.getItem(this.SHORTCUT_STORAGE_KEY);
+		var raw = localStorage.getItem(this.getShortcutStorageKey());
 		if (raw) stored = JSON.parse(raw);
 	} catch (e) {
 		stored = null;
@@ -206,7 +236,7 @@ Paint.prototype.loadShortcuts = function loadShortcuts () {
 
 Paint.prototype.saveShortcuts = function saveShortcuts () {
 	try {
-		localStorage.setItem(this.SHORTCUT_STORAGE_KEY, JSON.stringify(this.shortcuts));
+		localStorage.setItem(this.getShortcutStorageKey(), JSON.stringify(this.shortcuts));
 	} catch (e) {
 		console.error("Could not save keybindings", e);
 	}
@@ -271,7 +301,7 @@ Paint.prototype.resetKeybindings = function resetKeybindings () {
 		this.shortcuts[def.id] = def.key;
 	}
 	try {
-		localStorage.removeItem(this.SHORTCUT_STORAGE_KEY);
+		localStorage.removeItem(this.getShortcutStorageKey());
 	} catch (e) {
 		console.error("Could not reset keybindings", e);
 	}
@@ -322,6 +352,78 @@ Paint.prototype.redrawAll = function redrawAll () {
 
 	this.redrawPaths();
 	this.redrawFrames();
+	this.redrawGrid();
+};
+
+// Draws a client-side grid overlay; it is not part of the exported/synced image.
+Paint.prototype.redrawGrid = function redrawGrid () {
+	if (!this.gridCanvas || !this.gridContext) return;
+
+	var context = this.gridContext;
+	context.save();
+	context.setTransform(1, 0, 0, 1, 0, 0);
+	context.clearRect(0, 0, this.gridCanvas.width, this.gridCanvas.height);
+	context.restore();
+
+	if (!this.settings.showGrid) return;
+
+	var view = this.public;
+	if (!view) return;
+	var size = Number(this.settings.gridSize);
+	if (!isFinite(size) || size <= 0) return;
+
+	var zoom = view.zoom;
+	if (size * zoom < 4) return;
+	var left = view.leftTopX;
+	var top = view.leftTopY;
+	var width = this.gridCanvas.width;
+	var height = this.gridCanvas.height;
+
+	context.beginPath();
+	var firstX = Math.ceil(left / size) * size;
+	for (var worldX = firstX; worldX <= left + width / zoom; worldX += size) {
+		var screenX = Math.round((worldX - left) * zoom) + 0.5;
+		context.moveTo(screenX, 0);
+		context.lineTo(screenX, height);
+	}
+	var firstY = Math.ceil(top / size) * size;
+	for (var worldY = firstY; worldY <= top + height / zoom; worldY += size) {
+		var screenY = Math.round((worldY - top) * zoom) + 0.5;
+		context.moveTo(0, screenY);
+		context.lineTo(width, screenY);
+	}
+	context.strokeStyle = this.settings.gridColor || "rgba(0, 0, 0, 0.25)";
+	context.lineWidth = Number(this.settings.gridLineWidth) || 1;
+	context.stroke();
+};
+
+Paint.prototype.setGridVisible = function setGridVisible (visible) {
+	this.settings.showGrid = !!visible;
+	if (this.controls && this.controls.byName && this.controls.byName["toggle-grid"] && this.controls.byName["toggle-grid"].input) {
+		this.controls.byName["toggle-grid"].input.classList.toggle("paint-toggle-active", this.settings.showGrid);
+	}
+	this.redrawGrid();
+	this.dispatchEvent({
+		type: "gridchange",
+		visible: this.settings.showGrid,
+		size: this.settings.gridSize
+	});
+};
+
+Paint.prototype.toggleGrid = function toggleGrid () {
+	this.setGridVisible(!this.settings.showGrid);
+};
+
+Paint.prototype.setGridSize = function setGridSize (size) {
+	size = Number(size);
+	if (!isFinite(size) || size <= 0) return;
+	this.settings.gridSize = size;
+	this.redrawGrid();
+	this.dispatchEvent({
+		type: "gridchange",
+		visible: !!this.settings.showGrid,
+		size: this.settings.gridSize
+	});
 };
 
 Paint.prototype.setCaptype = function setCaptype (value) {
@@ -359,6 +461,56 @@ Paint.prototype.setRotation = function setRotation (value) {
 		rotation: this.rotation,
 		scale: this.scale
 	});
+};
+
+Paint.prototype.normalizeTextRotation = function normalizeTextRotation (value) {
+	value = Number(value);
+	if (!isFinite(value)) return 0;
+	value = value % 360;
+	if (value > 180) value -= 360;
+	if (value <= -180) value += 360;
+	return value;
+};
+
+Paint.prototype.syncTextRotationControl = function syncTextRotationControl () {
+	var control = this.controls && this.controls.byName && this.controls.byName["text-rotation"];
+	if (!control) return;
+	if (control.input) control.input.value = this.textRotation;
+	if (control.integerOutput) control.integerOutput.textContent = Math.round(this.textRotation) + "°";
+};
+
+Paint.prototype.setTextRotation = function setTextRotation (value) {
+	this.textRotation = this.normalizeTextRotation(value);
+	this.settings.textRotation = this.textRotation;
+	this.syncTextRotationControl();
+	if (this.textToolInput && this.lastMovePoint) {
+		this.drawTextPreview(this.textToolInput.value, this.lastMovePoint[0], this.lastMovePoint[1]);
+	}
+	this.dispatchEvent({
+		type: "textrotationchange",
+		rotation: this.textRotation
+	});
+	return this.textRotation;
+};
+
+Paint.prototype.drawTextPreview = function drawTextPreview (text, x, y) {
+	var context = this.effectsCanvasCtx;
+	context.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
+	if (!text) return;
+
+	context.save();
+	var textClip = this.getSelectionClip();
+	if (textClip) this.applyScreenClip(context, textClip);
+	context.font = (this.current_size * this.local.zoom) + "px Verdana, Geneva, sans-serif";
+	if (this.current_color && this.current_color.type === "gradient") {
+		context.fillStyle = this.current_color[0] ? this.current_color[0].color.toRgbString() : "#000000";
+	} else {
+		context.fillStyle = this.current_color && typeof this.current_color.toRgbString === "function" ? this.current_color.toRgbString() : "#000000";
+	}
+	context.translate(x, y);
+	context.rotate(this.textRotation * Math.PI / 180);
+	context.fillText(text.slice(0, 256), 0, 0);
+	context.restore();
 };
 
 Paint.prototype.createCanvasForLayer = function createCanvasForLayer (name, layerId) {
@@ -537,9 +689,14 @@ Paint.prototype.addCanvas = function addCanvas (container) {
 	// canvas.
 	this.lastCanvas = frameC;
 
+	// The grid is a client-side overlay between the frames and path previews
+	this.gridCanvas = this.newCanvasOnTop("grid");
+	this.gridContext = this.gridCanvas.getContext("2d");
+
 	// The paths are still being drawn, they are on top of everything else
 	this.pathCanvas = this.newCanvasOnTop("paths");
 	this.pathContext = this.pathCanvas.getContext("2d");
+	this.redrawGrid();
 };
 
 Object.defineProperty(Paint.prototype, "background", {
@@ -771,7 +928,41 @@ Paint.prototype.forEachTiledCanvas = function forEachTiledCanvas (callback) {
 };
 
 Paint.prototype.isDrawingTool = function isDrawingTool (tool) {
-	return tool === "brush" || tool === "pressure" || tool === "eraser" || tool === "fill" || tool === "line" || tool === "curve" || tool === "block" || tool === "text";
+	return tool === "brush" || tool === "pressure" || tool === "eraser" || tool === "blend" || tool === "spray" || tool === "fill" || tool === "line" || tool === "curve" || tool === "block" || tool === "text" ||
+		tool === "stamp_ok" || tool === "stamp_up" || tool === "stamp_down" || tool === "stamp_smile";
+};
+
+Paint.prototype.stampGlyphs = {
+	ok: "\u2705",
+	up: "\uD83D\uDC4D",
+	down: "\uD83D\uDC4E",
+	smile: "\uD83D\uDE42"
+};
+
+Paint.prototype.placeStamp = function placeStamp (event, stamp) {
+	if (event == "remove") {
+		this.effectsCanvas.style.cursor = "";
+		return;
+	}
+	if (event == "setup") {
+		this.effectsCanvas.style.cursor = "copy";
+		return;
+	}
+	if (!event || typeof event !== "object" || !this.stampGlyphs[stamp]) return;
+	if (event.type !== "mousedown" && event.type !== "touchstart") return;
+	if (event.type === "mousedown" && event.button !== 0) return;
+
+	var targetCoords = this.getCoords(event);
+	var scaledCoords = this.scaledCoords(targetCoords, event);
+
+	this.addUserDrawing({
+		type: "stamp",
+		stamp: stamp,
+		x: Math.round(this.local.leftTopX + scaledCoords[0] / this.local.zoom),
+		y: Math.round(this.local.leftTopY + scaledCoords[1] / this.local.zoom),
+		size: this.current_size,
+		color: this.current_color
+	});
 };
 
 Paint.prototype.addCoordDom = function addCoordDom (container) {
@@ -874,6 +1065,12 @@ Paint.prototype.clear = function clear () {
 	if (this.movePlacement) this.cancelMovePlacement();
 	if (this.imagePlacement) this.cancelImagePlacement();
 	if (this.curvePoints) this.cancelCurveTool();
+	if (this.sprayState) {
+		clearInterval(this.sprayState.timer);
+		delete this.sprayState;
+	}
+	delete this.blendState;
+	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
 	for (var k = 0; k < this.layerOrder.length; k++) {
 		var state = this.layerStates[this.layerOrder[k]];
 		if (!state) continue;
@@ -889,6 +1086,7 @@ Paint.prototype.clear = function clear () {
 	this.paths = {};
 	this.localUserPaths = [];
 	this.eraserPreviews = [];
+	this.localDrawings = [];
 	this.publicdrawings = [];
 
 	this.redrawPaths();
@@ -919,6 +1117,7 @@ Paint.prototype.goto = function goto (worldX, worldY) {
 	this.redrawPaths();
 	this.redrawFrames();
 	if (this.current_tool === "select") this.refreshSelectionOverlay();
+	this.redrawGrid();
 	this.dispatchEvent({
 		type: "move",
 		leftTopX: worldX,
@@ -1168,8 +1367,8 @@ Paint.prototype.wheel = function wheel (event) { // <---- new function
 	}
 };
 
-// From, to: [x, y]
-// Returns a data url of the background + public layer
+// From, to: [x, y] in world coordinates
+// Returns a data url of the visible background, public and local layers
 // Returns a canvas if returnCanvas is true
 Paint.prototype.exportImage = function exportImage (from, to, returnCanvas) {
 	var canvas = document.createElement("canvas");
@@ -1188,7 +1387,39 @@ Paint.prototype.exportImageLayers = function exportImageLayers (canvas, from, to
 		if (!state || this.hiddenLayers[state.id]) continue;
 		state.background.drawToCanvas(canvas, from, to);
 		state.public.drawToCanvas(canvas, from, to);
+		state.local.drawToCanvas(canvas, from, to);
 	}
+};
+
+// Exports the currently visible viewport as a PNG data URL, or a canvas when
+// returnCanvas is true. Editor overlays (grid, paths, selection, effects) are
+// not part of the exported image.
+Paint.prototype.exportView = function exportView (returnCanvas) {
+	var layerState = this.getActiveLayerState();
+	if (!layerState || !this.canvasArray[0]) return null;
+	var view = layerState.public;
+	var screenWidth = this.canvasArray[0].width;
+	var screenHeight = this.canvasArray[0].height;
+	var from = [view.leftTopX, view.leftTopY];
+	var to = [
+		view.leftTopX + screenWidth / view.zoom,
+		view.leftTopY + screenHeight / view.zoom
+	];
+	return this.exportImage(from, to, returnCanvas);
+};
+
+// Downloads the currently visible viewport as a PNG, returning its data URL.
+Paint.prototype.saveImage = function saveImage (filename) {
+	var dataUrl = this.exportView();
+	if (!dataUrl) return null;
+	var link = document.createElement("a");
+	link.href = dataUrl;
+	link.download = filename || "paint.png";
+	link.style.display = "none";
+	document.body.appendChild(link);
+	link.click();
+	document.body.removeChild(link);
+	return dataUrl;
 };
 
 Paint.prototype.redrawLocalDrawings = function redrawLocalDrawings () {
@@ -4218,16 +4449,27 @@ Paint.prototype.undodrawings = function undodrawings (socketid, all) {
 	this.redrawFrames();
 };
 
+Paint.prototype.isDrawingInProgress = function isDrawingInProgress () {
+	return !!(this.brushing || this.blendState || this.sprayState || (this.lastLinePoint && this.leftClick) ||
+		(this.curvePoints && this.curvePoints.length) || this.imagePlacement || this.movePlacement);
+};
+
 Paint.prototype.undo = function undo () {
+	// Ignore undo requests while a stroke/edit is still being made so the
+	// active stroke cannot be finalized against stale history.
+	if (this.isDrawingInProgress()) return false;
 	this.dispatchEvent({
 		type: "undo"
 	});
+	return true;
 };
 
 Paint.prototype.redo = function redo () {
+	if (this.isDrawingInProgress()) return false;
 	this.dispatchEvent({
 		type: "redo"
 	});
+	return true;
 };
 
 Paint.prototype.redodrawings = function redodrawings (socketid, drawing) {
@@ -4491,6 +4733,11 @@ Paint.prototype.drawDrawing = function drawDrawing (layer, drawing) {
 	target.redrawOnce();
 };
 
+Paint.prototype.pickColorFromEvent = function pickColorFromEvent (event) {
+	var targetCoords = this.getCoords(event);
+	this.setColor(this.getColorAt(targetCoords).setAlpha(this.current_color.getAlpha()));
+};
+
 // User interaction on the canvas
 Paint.prototype.exectool = function exectool (event) {
 	// Don't do the default stuff
@@ -4536,6 +4783,27 @@ Paint.prototype.exectool = function exectool (event) {
 		}
 		if (event.button === 2) {
 			this.rightClick = false;
+		}
+	}
+
+	// Right click picks the color under the cursor without changing tools.
+	// Alt+right-drag keeps its existing brush size behavior, and right click
+	// still finishes an in-progress curve.
+	if (event && typeof event === "object") {
+		var curveInProgress = this.current_tool === "curve" && this.curvePoints && this.curvePoints.length;
+		if (!curveInProgress && event.type === "mousedown" && event.button === 2 && !event.altKey) {
+			this.rightPicking = true;
+			this.pickColorFromEvent(event);
+			return;
+		}
+		if (this.rightPicking && (event.type === "mousemove" || event.type === "mouseleave" || (event.type === "mouseup" && event.button === 2))) {
+			if (event.type === "mousemove") this.pickColorFromEvent(event);
+			if (event.type === "mouseleave") {
+				this.leftClick = false;
+				this.rightClick = false;
+			}
+			if (event.type !== "mousemove") delete this.rightPicking;
+			return;
 		}
 	}
 
@@ -4614,11 +4882,55 @@ Paint.prototype.changeTool = function changeTool (tool) {
 	for (var name in this.controls.byName)
 		this.controls.byName[name].input.classList.remove("paint-selected-tool");
 
+	var textRotationControl = this.controls.byName["text-rotation"];
+	if (textRotationControl && textRotationControl.containerAppend) {
+		this.updateControlVisibility("text-rotation");
+	}
+
 	this.controls.byName[tool].input.classList.add("paint-selected-tool");
 	this.exectool("setup");
 	if (tool === "select") this.renderSelectionScene();
 	if (this.selection || previousTool === "select") this.dispatchSelectionChange();
 	this.dispatchEvent({ type: "cursorstatechange" });
+};
+
+Paint.prototype.isControlVisible = function isControlVisible (name) {
+	return !(this.hiddenControls && this.hiddenControls[name]);
+};
+
+Paint.prototype.updateControlVisibility = function updateControlVisibility (name) {
+	var control = this.controls && this.controls.byName && this.controls.byName[name];
+	if (!control || !control.containerAppend) return;
+
+	var visible = this.isControlVisible(name);
+	if (name === "text-rotation") visible = visible && this.current_tool === "text";
+
+	var element = control.containerAppend;
+	var next = element.nextSibling;
+	if (next && next.classList && next.classList.contains("sp-replacer")) {
+		// Spectrum hides the original color input and inserts a replacer next to it.
+		next.style.display = visible ? "" : "none";
+		return;
+	}
+	if (element.style) element.style.display = visible ? "" : "none";
+};
+
+Paint.prototype.setControlVisible = function setControlVisible (name, visible) {
+	if (!this.controls || !this.controls.byName || !this.controls.byName[name]) return false;
+	this.hiddenControls = this.hiddenControls || {};
+	if (visible) delete this.hiddenControls[name];
+	else this.hiddenControls[name] = true;
+	this.updateControlVisibility(name);
+	return true;
+};
+
+Paint.prototype.addControl = function addControl (control, beforeName) {
+	if (!this.controls || !control || !control.name) return false;
+	var built = this.controls.addControl(control, beforeName || control.before);
+	if (!built) return false;
+	this.hiddenControls = this.hiddenControls || {};
+	this.updateControlVisibility(control.name);
+	return true;
 };
 
 Paint.prototype._changeColor = function _changeColor (color) {
@@ -4663,7 +4975,6 @@ Paint.prototype.changeToolSize = function changeToolSize (size, setinput) {
 
 Paint.prototype.setColor = function setColor (color) {
 	if (this.brushing) return;
-	console.log(this.brushing);
 	this._changeColor(color);
 	$(this.controls.byName["tool-color"].input).spectrum("set", this.current_color);
 };
@@ -4717,6 +5028,52 @@ Paint.prototype.createControlArray = function createControlArray () {
 		image: "images/icons/fill.png",
 		title: "Change tool to fill",
 		value: "fill",
+		action: this.changeTool.bind(this)
+	}, {
+		name: "blend",
+		type: "button",
+		image: "images/icons/blend.svg",
+		title: "Change tool to blend (smudge colors)",
+		value: "blend",
+		action: this.changeTool.bind(this)
+	}, {
+		name: "spray",
+		type: "button",
+		image: "images/icons/spray.svg",
+		title: "Change tool to spray",
+		value: "spray",
+		action: this.changeTool.bind(this)
+	}, {
+		name: "stamp_ok",
+		type: "button",
+		classAppend: "stamp-button ",
+		text: "\u2705",
+		title: "Stamp a green OK",
+		value: "stamp_ok",
+		action: this.changeTool.bind(this)
+	}, {
+		name: "stamp_up",
+		type: "button",
+		classAppend: "stamp-button ",
+		text: "\uD83D\uDC4D",
+		title: "Stamp a thumbs up",
+		value: "stamp_up",
+		action: this.changeTool.bind(this)
+	}, {
+		name: "stamp_down",
+		type: "button",
+		classAppend: "stamp-button ",
+		text: "\uD83D\uDC4E",
+		title: "Stamp a thumbs down",
+		value: "stamp_down",
+		action: this.changeTool.bind(this)
+	}, {
+		name: "stamp_smile",
+		type: "button",
+		classAppend: "stamp-button ",
+		text: "\uD83D\uDE42",
+		title: "Stamp a smiley",
+		value: "stamp_smile",
 		action: this.changeTool.bind(this)
 	}, {
 		name: "importimage",
@@ -4774,13 +5131,24 @@ Paint.prototype.createControlArray = function createControlArray () {
 	},*/ {
 		name: "tool-size",
 		type: "integer",
-		range: true,
+		range: this.settings.brushSizeInput !== "number",
 		text: "Tool size",
 		min: 1,
 		max: this.defaultSettings.maxSize,
 		value: 5,
 		title: "Change the size of the tool",
 		action: this.changeToolSize.bind(this)
+	}, {
+		name: "text-rotation",
+		type: "integer",
+		classAppend: "text-rotation ",
+		range: true,
+		text: "Text rotation",
+		min: -180,
+		max: 180,
+		value: this.textRotation,
+		title: "Rotation of new text in degrees",
+		action: this.setTextRotation.bind(this)
 	}, {
 		name: "zoom-in",
 		type: "button",
@@ -4802,6 +5170,12 @@ Paint.prototype.createControlArray = function createControlArray () {
 		title: "Zoom out",
 		value: 1 / 1.2,
 		action: this.zoom.bind(this)
+	}, {
+		name: "toggle-grid",
+		type: "button",
+		image: "images/icons/grid.svg",
+		title: "Toggle grid",
+		action: this.toggleGrid.bind(this)
 	}, {
 		name: "tool-color",
 		type: "color",
@@ -4913,13 +5287,25 @@ Paint.prototype.getCoords = function getCoords (event) {
 
 // TODO: Fix rotation and mirror
 Paint.prototype.getColorAt = function getColorAt (point) {
-	for (var cKey = 0; cKey < this.canvasArray.length; cKey++) {
-		this.tempPixelCtx.drawImage(this.canvasArray[cKey], point[0], point[1], 1, 1, 0, 0, 1, 1);
+	var context = this.tempPixelCtx;
+	context.save();
+	context.setTransform(1, 0, 0, 1, 0, 0);
+	context.clearRect(0, 0, 1, 1);
+	context.restore();
+
+	for (var k = 0; k < this.layerOrder.length; k++) {
+		var layerId = this.layerOrder[k];
+		if (this.hiddenLayers[layerId]) continue;
+		var state = this.layerStates[layerId];
+		if (!state) continue;
+		context.drawImage(state.background.canvas, point[0], point[1], 1, 1, 0, 0, 1, 1);
+		context.drawImage(state.public.canvas, point[0], point[1], 1, 1, 0, 0, 1, 1);
+		context.drawImage(state.local.canvas, point[0], point[1], 1, 1, 0, 0, 1, 1);
 	}
 
-	var pixel = this.tempPixelCtx.getImageData(0, 0, 1, 1).data;
+	var pixel = context.getImageData(0, 0, 1, 1).data;
 
-	return tinycolor(this.rgbToHex(pixel[0], pixel[1], pixel[2]));
+	return tinycolor(this.rgbToHex(pixel[0], pixel[1], pixel[2])).setAlpha(pixel[3] / 255);
 };
 
 Paint.prototype.scaledCoords = function scaledCoords (point, event) {
@@ -5099,17 +5485,266 @@ Paint.prototype.finishCurveTool = function finishCurveTool () {
 	return true;
 };
 
+// Soft, deterministic dab used by the blend (smudge) tool
+Paint.prototype.drawBlendDab = function drawBlendDab (context, x, y, radius, color, alpha) {
+	var rgb = tinycolor(color).toRgb();
+	alpha = Number(alpha);
+	if (!isFinite(alpha)) alpha = 1;
+	alpha = Math.max(0, Math.min(1, alpha));
+
+	var layers = [
+		[1, 0.12],
+		[0.68, 0.22],
+		[0.4, 0.36]
+	];
+	for (var k = 0; k < layers.length; k++) {
+		context.beginPath();
+		context.arc(x, y, radius * layers[k][0], 0, 2 * Math.PI, false);
+		context.fillStyle = "rgba(" + rgb.r + "," + rgb.g + "," + rgb.b + "," + (alpha * layers[k][1]) + ")";
+		context.fill();
+	}
+};
+
+Paint.prototype.addBlendDab = function addBlendDab (state, targetPoint, scaledPoint, radius) {
+	if (!state || state.dabs.length >= (this.BLEND_MAX_DABS || 500)) return;
+
+	var sampled = this.getColorAt(targetPoint);
+	var alpha = sampled.getAlpha();
+	var hex = sampled.toHexString();
+	if (isFinite(alpha) && alpha >= 0.05) {
+		state.lastColor = hex;
+		state.lastAlpha = alpha;
+	} else if (state.lastColor) {
+		// Keep smearing the last sampled color across transparent areas.
+		hex = state.lastColor;
+		alpha = state.lastAlpha;
+	} else {
+		var fallback = this.current_color;
+		if (fallback && fallback.type === "gradient") fallback = fallback[0] ? fallback[0].color : null;
+		if (!fallback || typeof fallback.toHexString !== "function") fallback = tinycolor("#000000");
+		hex = fallback.toHexString();
+		alpha = typeof fallback.getAlpha === "function" ? fallback.getAlpha() : 1;
+		state.lastColor = hex;
+		state.lastAlpha = alpha;
+	}
+
+	var worldX = this.local.leftTopX + scaledPoint[0] / this.local.zoom;
+	var worldY = this.local.leftTopY + scaledPoint[1] / this.local.zoom;
+	state.dabs.push([worldX, worldY, radius, hex, alpha]);
+	this.effectsCanvasCtx.save();
+	var previewClip = this.getSelectionClip();
+	if (previewClip) this.applyScreenClip(this.effectsCanvasCtx, previewClip);
+	this.drawBlendDab(this.effectsCanvasCtx, targetPoint[0], targetPoint[1], radius * this.local.zoom, hex, alpha);
+	this.effectsCanvasCtx.restore();
+};
+
+Paint.prototype.spawnSprayDab = function spawnSprayDab (state) {
+	if (!state || state.dabs.length >= (this.SPRAY_MAX_DABS || 800)) return false;
+
+	var angle = Math.random() * Math.PI * 2;
+	var distance = Math.sqrt(Math.random()) * state.size * 2;
+	var dotRadius = Math.max(1, state.size * 0.25);
+	var worldX = state.worldX + Math.cos(angle) * distance;
+	var worldY = state.worldY + Math.sin(angle) * distance;
+
+	state.dabs.push([worldX, worldY, dotRadius]);
+
+	var screenX = (worldX - this.local.leftTopX) * this.local.zoom;
+	var screenY = (worldY - this.local.leftTopY) * this.local.zoom;
+	this.drawSprayPreview(screenX, screenY, dotRadius * this.local.zoom, state.color);
+	return true;
+};
+
+Paint.prototype.spawnSprayBurst = function spawnSprayBurst (state, count) {
+	if (!state || this.sprayState !== state) return;
+	for (var k = 0; k < count; k++) {
+		if (!this.spawnSprayDab(state)) break;
+	}
+};
+
+Paint.prototype.drawSprayPreview = function drawSprayPreview (x, y, radius, color) {
+	var context = this.effectsCanvasCtx;
+	context.save();
+	var previewClip = this.getSelectionClip();
+	if (previewClip) this.applyScreenClip(context, previewClip);
+	context.fillStyle = color && typeof color.toRgbString === "function" ? color.toRgbString() : tinycolor(color || "#000000").toRgbString();
+	context.beginPath();
+	context.arc(x, y, radius, 0, 2 * Math.PI, false);
+	context.fill();
+	context.restore();
+};
+
 // Tools, called on events
 Paint.prototype.tools = {
+	blend: function blend (paint, event) {
+		if (event == "remove") {
+			delete paint.blendState;
+			paint.effectsCanvasCtx.clearRect(0, 0, paint.effectsCanvas.width, paint.effectsCanvas.height);
+			paint.effectsCanvas.style.cursor = "";
+			return;
+		}
+		if (event == "setup") {
+			paint.effectsCanvas.style.cursor = "crosshair";
+			return;
+		}
+		if (!event || typeof event !== "object") return;
+
+		var targetCoords = paint.getCoords(event);
+		var scaledCoords = paint.scaledCoords(targetCoords, event);
+		var state = paint.blendState;
+
+		if ((event.type == "mousedown" || event.type == "touchstart") && !state) {
+			if (event.type == "mousedown" && event.button !== 0) return;
+			var radius = Math.max(1, paint.current_size / 2);
+			state = {
+				dabs: [],
+				size: paint.current_size,
+				radius: radius,
+				lastTarget: [targetCoords[0], targetCoords[1]],
+				lastScaled: [scaledCoords[0], scaledCoords[1]]
+			};
+			paint.blendState = state;
+			paint.addBlendDab(state, targetCoords, scaledCoords, radius);
+			return;
+		}
+
+		if (!state) return;
+
+		if (event.type == "mousemove" || event.type == "touchmove") {
+			var dx = targetCoords[0] - state.lastTarget[0];
+			var dy = targetCoords[1] - state.lastTarget[1];
+			var distance = Math.sqrt(dx * dx + dy * dy);
+			var step = Math.max(1, state.radius * paint.local.zoom * 0.35);
+			if (distance >= step) {
+				var steps = Math.min(Math.ceil(distance / step), 60);
+				for (var k = 1; k <= steps; k++) {
+					var t = k / steps;
+					var targetPoint = [
+						state.lastTarget[0] + dx * t,
+						state.lastTarget[1] + dy * t
+					];
+					var scaledPoint = [
+						state.lastScaled[0] + (scaledCoords[0] - state.lastScaled[0]) * t,
+						state.lastScaled[1] + (scaledCoords[1] - state.lastScaled[1]) * t
+					];
+					paint.addBlendDab(state, targetPoint, scaledPoint, state.radius);
+				}
+				state.lastTarget = [targetCoords[0], targetCoords[1]];
+				state.lastScaled = [scaledCoords[0], scaledCoords[1]];
+			}
+			return;
+		}
+
+		if (event.type == "mouseup" || event.type == "touchend" || event.type == "mouseleave") {
+			paint.effectsCanvasCtx.clearRect(0, 0, paint.effectsCanvas.width, paint.effectsCanvas.height);
+			delete paint.blendState;
+			if (state.dabs.length) {
+				paint.addUserDrawing({
+					type: "blend",
+					x: Math.round(state.dabs[0][0]),
+					y: Math.round(state.dabs[0][1]),
+					size: state.size,
+					dabs: state.dabs
+				});
+			}
+		}
+	},
+	spray: function spray (paint, event) {
+		if (event == "remove") {
+			if (paint.sprayState) {
+				clearInterval(paint.sprayState.timer);
+				delete paint.sprayState;
+			}
+			paint.effectsCanvasCtx.clearRect(0, 0, paint.effectsCanvas.width, paint.effectsCanvas.height);
+			paint.effectsCanvas.style.cursor = "";
+			return;
+		}
+		if (event == "setup") {
+			paint.effectsCanvas.style.cursor = "crosshair";
+			return;
+		}
+		if (!event || typeof event !== "object") return;
+
+		var targetCoords = paint.getCoords(event);
+		var scaledCoords = paint.scaledCoords(targetCoords, event);
+		var state = paint.sprayState;
+
+		if ((event.type == "mousedown" || event.type == "touchstart") && !state) {
+			if (event.type == "mousedown" && event.button !== 0) return;
+			// tinycolor uses ARGB hex8 (alpha first); it round-trips alpha correctly in this codebase
+			var color = paint.current_color && typeof paint.current_color.toHex8String === "function" ? tinycolor(paint.current_color.toHex8String()) : tinycolor(paint.current_color || "#000000");
+			state = {
+				dabs: [],
+				size: paint.current_size,
+				color: color,
+				worldX: paint.local.leftTopX + scaledCoords[0] / paint.local.zoom,
+				worldY: paint.local.leftTopY + scaledCoords[1] / paint.local.zoom
+			};
+			paint.sprayState = state;
+			state.timer = setInterval(function () {
+				paint.spawnSprayBurst(state, 2);
+			}, paint.SPRAY_INTERVAL || 30);
+			paint.spawnSprayBurst(state, 3);
+			return;
+		}
+
+		if (!state) return;
+
+		if (event.type == "mousemove" || event.type == "touchmove") {
+			state.worldX = paint.local.leftTopX + scaledCoords[0] / paint.local.zoom;
+			state.worldY = paint.local.leftTopY + scaledCoords[1] / paint.local.zoom;
+			paint.spawnSprayBurst(state, 2);
+			return;
+		}
+
+		if (event.type == "mouseup" || event.type == "touchend" || event.type == "mouseleave") {
+			clearInterval(state.timer);
+			paint.effectsCanvasCtx.clearRect(0, 0, paint.effectsCanvas.width, paint.effectsCanvas.height);
+			delete paint.sprayState;
+			if (state.dabs.length) {
+				paint.addUserDrawing({
+					type: "spray",
+					x: Math.round(state.dabs[0][0]),
+					y: Math.round(state.dabs[0][1]),
+					size: state.size,
+					color: state.color,
+					dabs: state.dabs
+				});
+			}
+		}
+	},
+	stamp_ok: function stampOk (paint, event) {
+		paint.placeStamp(event, "ok");
+	},
+	stamp_up: function stampUp (paint, event) {
+		paint.placeStamp(event, "up");
+	},
+	stamp_down: function stampDown (paint, event) {
+		paint.placeStamp(event, "down");
+	},
+	stamp_smile: function stampSmile (paint, event) {
+		paint.placeStamp(event, "smile");
+	},
 	zoom: function zoom (paint, event) {
 		if (event == "remove") {
 			delete paint.lastZoomPoint;
 			delete paint.lastZoomPointDelta;
+			delete paint.lastZoomStart;
+			delete paint.lastZoomDragged;
 			paint.effectsCanvas.style.cursor = "";
 
 			if (typeof paint.effectsCanvasCtx.setLineDash == "function")
 				paint.effectsCanvasCtx.setLineDash([]);
 
+			return;
+		}
+
+		if (event && event.type == "mouseleave") {
+			delete paint.lastZoomPoint;
+			delete paint.lastZoomPointDelta;
+			delete paint.lastZoomStart;
+			delete paint.lastZoomDragged;
+			paint.effectsCanvasCtx.clearRect(0, 0, paint.effectsCanvas.width, paint.effectsCanvas.height);
 			return;
 		}
 
@@ -5123,14 +5758,38 @@ Paint.prototype.tools = {
 			paint.lastTargetZoomPoint = targetCoords;
 			paint.lastZoomPoint = scaledCoords;
 			paint.lastZoomPointDelta = scaledCoords;
+			paint.lastZoomStart = {
+				x: targetCoords[0],
+				y: targetCoords[1],
+				scaledX: scaledCoords[0],
+				scaledY: scaledCoords[1],
+				zoomOut: event.button === 2 || !!event.altKey
+			};
+			paint.lastZoomDragged = false;
 		}
 
-		if (event.type == "mouseup" || event.type == "touchend") {
+		if ((event.type == "mouseup" || event.type == "touchend") && paint.lastZoomPoint) {
+			// A press without dragging zooms in on the clicked point.
+			// Right click or alt+click zooms out.
+			if (paint.lastZoomStart && !paint.lastZoomDragged) {
+				var clickFactor = paint.ZOOM_STEP || 1.2;
+				var clickZoom = paint.lastZoomStart.zoomOut ? (1 / clickFactor) : clickFactor;
+				paint.zoomToPoint(paint.public.zoom * clickZoom, paint.lastZoomStart.scaledX, paint.lastZoomStart.scaledY);
+			}
 			delete paint.lastZoomPoint;
 			delete paint.lastZoomPointDelta;
+			delete paint.lastZoomStart;
+			delete paint.lastZoomDragged;
 		}
 
 		if ((event.type == "mousemove" || event.type == "touchmove") && paint.lastZoomPoint) {
+			if (!paint.lastZoomDragged && paint.lastZoomStart) {
+				var moveX = targetCoords[0] - paint.lastZoomStart.x;
+				var moveY = targetCoords[1] - paint.lastZoomStart.y;
+				if (Math.sqrt(moveX * moveX + moveY * moveY) < 4) return;
+				paint.lastZoomDragged = true;
+			}
+
 			paint.effectsCanvasCtx.clearRect(0, 0, paint.effectsCanvas.width, paint.effectsCanvas.height);
 			
 			var x1 = scaledCoords[0];
@@ -5514,6 +6173,7 @@ Paint.prototype.tools = {
 			// Remove lastmove data
 			delete paint.lastMovePoint;
 			delete paint.lastToolText;
+			paint.effectsCanvasCtx.clearRect(0, 0, paint.effectsCanvas.width, paint.effectsCanvas.height);
 
 			// Remove the text tool from dom and paint object
 			paint.textToolInput && paint.container.removeChild(paint.textToolInput);
@@ -5521,9 +6181,13 @@ Paint.prototype.tools = {
 			return;
 		}
 
-		// Get the coordinates relative to the canvas
-		var targetCoords = paint.getCoords(event);
-		var scaledCoords = paint.scaledCoords(targetCoords, event);
+		var targetCoords = null;
+		var scaledCoords = null;
+		if (event && typeof event === "object") {
+			// Get the coordinates relative to the canvas
+			targetCoords = paint.getCoords(event);
+			scaledCoords = paint.scaledCoords(targetCoords, event);
+		}
 
 		// Create an input for the text if one doesn't exist
 		if (!paint.textToolInput) {
@@ -5540,55 +6204,38 @@ Paint.prototype.tools = {
 
 		paint.textToolInput.focus();
 
-		if ((event.type == "mouseup" || event.type == "touchend") && paint.textToolInput.value) {
+		if ((event.type == "mousedown" || event.type == "touchstart") && scaledCoords) {
+			paint.lastMovePoint = scaledCoords;
+			paint.drawTextPreview(paint.textToolInput.value, scaledCoords[0], scaledCoords[1]);
+		}
+
+		if ((event.type == "mouseup" || event.type == "touchend") && scaledCoords && paint.textToolInput.value) {
+			paint.lastMovePoint = scaledCoords;
 			paint.addUserDrawing({
 				type: "text",
 				text: paint.textToolInput.value.slice(0, 256) || "",
 				x: Math.round(paint.local.leftTopX + (scaledCoords[0] / paint.local.zoom)),
 				y: Math.round(paint.local.leftTopY + (scaledCoords[1] / paint.local.zoom)),
 				size: paint.current_size,
-				color: paint.current_color
+				color: paint.current_color,
+				rotation: paint.textRotation || 0
 			});
 			paint.textToolInput.value = "";
+			paint.lastToolText = "";
+			paint.effectsCanvasCtx.clearRect(0, 0, paint.effectsCanvas.width, paint.effectsCanvas.height);
 		}
 
-		if (event.type == "mousemove" || event.type == "touchmove") {
-			paint.lastMovePoint = paint.lastMovePoint || [0, 0];
-
-			paint.effectsCanvasCtx.font = paint.current_size * paint.local.zoom + "px Verdana, Geneva, sans-serif";
-
-			// Remove the old text and draw the new one (use half height margin)
-			paint.effectsCanvasCtx.clearRect(paint.lastMovePoint[0],
-			                                 paint.lastMovePoint[1] - (paint.current_size * paint.local.zoom * 1.5),
-			                                 paint.effectsCanvasCtx.measureText(paint.lastToolText).width,
-			                                 paint.current_size * paint.local.zoom * 2);
-
-			paint.effectsCanvasCtx.save();
-			var textClip = paint.getSelectionClip();
-			if (textClip) paint.applyScreenClip(paint.effectsCanvasCtx, textClip);
-			paint.effectsCanvasCtx.fillStyle = paint.current_color.toRgbString();
-			paint.effectsCanvasCtx.fillText(paint.textToolInput.value.slice(0, 256), scaledCoords[0], scaledCoords[1]);
-			paint.effectsCanvasCtx.restore();
-
-			paint.lastToolText = paint.textToolInput.value.slice(0, 256);
+		if ((event.type == "mousemove" || event.type == "touchmove") && scaledCoords) {
 			paint.lastMovePoint = scaledCoords;
+			paint.lastToolText = paint.textToolInput.value.slice(0, 256);
+			paint.drawTextPreview(paint.lastToolText, scaledCoords[0], scaledCoords[1]);
 		}
 
 		if (event == "redraw") {
-			paint.effectsCanvasCtx.font = paint.current_size * paint.local.zoom + "px Verdana, Geneva, sans-serif";
-			// Remove the old text and draw the new one (use half height margin)
-			paint.effectsCanvasCtx.clearRect(paint.lastMovePoint[0],
-			                                 paint.lastMovePoint[1] - (paint.current_size * paint.local.zoom * 1.5),
-			                                 paint.effectsCanvasCtx.measureText(paint.lastToolText).width,
-			                                 paint.current_size * paint.local.zoom * 2);
-
-			paint.effectsCanvasCtx.save();
-			var redrawTextClip = paint.getSelectionClip();
-			if (redrawTextClip) paint.applyScreenClip(paint.effectsCanvasCtx, redrawTextClip);
-			paint.effectsCanvasCtx.fillStyle = paint.current_color.toRgbString();
-			paint.effectsCanvasCtx.fillText(paint.textToolInput.value.slice(0, 256), paint.lastMovePoint[0], paint.lastMovePoint[1]);
-			paint.effectsCanvasCtx.restore();
-			paint.lastToolText = paint.textToolInput.value.slice(0, 256);
+			if (paint.lastMovePoint) {
+				paint.lastToolText = paint.textToolInput.value.slice(0, 256);
+				paint.drawTextPreview(paint.lastToolText, paint.lastMovePoint[0], paint.lastMovePoint[1]);
+			}
 		}
 	},
 	change_size: function change_size (paint, event) {
@@ -5686,7 +6333,7 @@ Paint.prototype.tools = {
 				p2 = p3;
 			}
 			paint.anglething =  Math.atan2(p2.y - p1.y, p2.x - p1.x) * 180 / Math.PI;
-			paint.anglething -= anondraw.collab.paint.rotation;
+			paint.anglething -= paint.rotation;
 		}
 		
 		if ((event.type == "mousemove" || event.type == "touchmove") && paint.lastChangeRotationPoint) {
@@ -5783,12 +6430,20 @@ Paint.prototype.drawFunctions = {
 		this.drawPath(drawing, context, tiledCanvas);
 	},
 	text: function (context, drawing, tiledCanvas) {
+		var rotation = typeof drawing.rotation === "number" && isFinite(drawing.rotation) ? drawing.rotation : 0;
+		var color = drawing.color && typeof drawing.color.toRgbString === "function" ? drawing.color.toRgbString() : tinycolor(drawing.color || "#000000").toRgbString();
+
 		context.save();
 		if (drawing.clip) this.applyWorldClip(context, drawing.clip);
 		context.font = drawing.size + "px Verdana, Geneva, sans-serif";
-		context.fillStyle = drawing.color.toRgbString();
-
-		context.fillText(drawing.text, drawing.x, drawing.y);
+		context.fillStyle = color;
+		if (rotation) {
+			context.translate(drawing.x, drawing.y);
+			context.rotate(rotation * Math.PI / 180);
+			context.fillText(drawing.text, 0, 0);
+		} else {
+			context.fillText(drawing.text, drawing.x, drawing.y);
+		}
 		context.restore();
 
 		if (tiledCanvas) {
@@ -5796,10 +6451,32 @@ Paint.prototype.drawFunctions = {
 			// and that doesnt have a meastureText function that actually returns
 			// valid data, so we need to create a hidden context
 			var hiddenContext = document.createElement("canvas").getContext("2d");
-			hiddenContext.font = drawing.size + "pt Verdana, Geneva, sans-serif";
+			hiddenContext.font = drawing.size + "px Verdana, Geneva, sans-serif";
 			var textWidth = hiddenContext.measureText(drawing.text).width;
 
-			tiledCanvas.drawingRegion(drawing.x, drawing.y - drawing.size, drawing.x + textWidth, drawing.y, drawing.size);
+			if (rotation) {
+				var angle = rotation * Math.PI / 180;
+				var cos = Math.cos(angle);
+				var sin = Math.sin(angle);
+				var corners = [
+					[0, -drawing.size],
+					[textWidth, -drawing.size],
+					[textWidth, drawing.size * 0.4],
+					[0, drawing.size * 0.4]
+				];
+				var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+				for (var k = 0; k < corners.length; k++) {
+					var cornerX = drawing.x + corners[k][0] * cos - corners[k][1] * sin;
+					var cornerY = drawing.y + corners[k][0] * sin + corners[k][1] * cos;
+					minX = Math.min(minX, cornerX);
+					minY = Math.min(minY, cornerY);
+					maxX = Math.max(maxX, cornerX);
+					maxY = Math.max(maxY, cornerY);
+				}
+				tiledCanvas.drawingRegion(minX, minY, maxX, maxY, drawing.size);
+			} else {
+				tiledCanvas.drawingRegion(drawing.x, drawing.y - drawing.size, drawing.x + textWidth, drawing.y, drawing.size);
+			}
 			tiledCanvas.executeNoRedraw();
 		}
 	},
@@ -5839,15 +6516,103 @@ Paint.prototype.drawFunctions = {
 	},
 	image: function (context, drawing, tiledCanvas) {
 		this.drawImageDrawing(context, drawing, tiledCanvas);
+	},
+	blend: function (context, drawing, tiledCanvas) {
+		if (!drawing || !Array.isArray(drawing.dabs) || !drawing.dabs.length) return;
+
+		var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+		var drew = false;
+		context.save();
+		if (drawing.clip) this.applyWorldClip(context, drawing.clip);
+		for (var k = 0; k < drawing.dabs.length; k++) {
+			var dab = drawing.dabs[k];
+			if (!Array.isArray(dab) || dab.length < 4) continue;
+			var x = Number(dab[0]), y = Number(dab[1]), radius = Number(dab[2]);
+			if (!isFinite(x) || !isFinite(y) || !isFinite(radius) || radius <= 0) continue;
+			var alpha = dab.length > 4 ? Number(dab[4]) : 1;
+			this.drawBlendDab(context, x, y, radius, dab[3], alpha);
+			minX = Math.min(minX, x - radius);
+			minY = Math.min(minY, y - radius);
+			maxX = Math.max(maxX, x + radius);
+			maxY = Math.max(maxY, y + radius);
+			drew = true;
+		}
+		context.restore();
+
+		if (drew && tiledCanvas) {
+			tiledCanvas.drawingRegion(minX, minY, maxX, maxY, 0);
+			tiledCanvas.executeNoRedraw();
+		}
+	},
+	spray: function (context, drawing, tiledCanvas) {
+		if (!drawing || !Array.isArray(drawing.dabs) || !drawing.dabs.length) return;
+
+		var color = drawing.color && typeof drawing.color.toRgbString === "function" ? drawing.color : tinycolor(drawing.color || "#000000");
+		var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+		var drew = false;
+
+		context.save();
+		if (drawing.clip) this.applyWorldClip(context, drawing.clip);
+		context.fillStyle = color.toRgbString();
+		for (var k = 0; k < drawing.dabs.length; k++) {
+			var dab = drawing.dabs[k];
+			if (!Array.isArray(dab) || dab.length < 3) continue;
+			var x = Number(dab[0]), y = Number(dab[1]), radius = Number(dab[2]);
+			if (!isFinite(x) || !isFinite(y) || !isFinite(radius) || radius <= 0) continue;
+			context.beginPath();
+			context.arc(x, y, radius, 0, 2 * Math.PI, false);
+			context.fill();
+			minX = Math.min(minX, x - radius);
+			minY = Math.min(minY, y - radius);
+			maxX = Math.max(maxX, x + radius);
+			maxY = Math.max(maxY, y + radius);
+			drew = true;
+		}
+		context.restore();
+
+		if (drew && tiledCanvas) {
+			tiledCanvas.drawingRegion(minX, minY, maxX, maxY, 0);
+			tiledCanvas.executeNoRedraw();
+		}
+	},
+	stamp: function (context, drawing, tiledCanvas) {
+		var glyph = this.stampGlyphs[drawing.stamp];
+		if (!glyph) return;
+
+		var fontSize = Math.max(8, Number(drawing.size) * 4 || 20);
+		var color = drawing.color && typeof drawing.color.toRgbString === "function" ? drawing.color.toRgbString() : (drawing.color || "#000000");
+
+		context.save();
+		if (drawing.clip) this.applyWorldClip(context, drawing.clip);
+		context.font = fontSize + 'px "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif';
+		context.textAlign = "center";
+		context.textBaseline = "middle";
+		context.fillStyle = color;
+		context.fillText(glyph, drawing.x, drawing.y);
+		context.restore();
+
+		if (tiledCanvas) {
+			var radius = fontSize * 0.6;
+			tiledCanvas.drawingRegion(drawing.x - radius, drawing.y - radius, drawing.x + radius, drawing.y + radius, 0);
+			tiledCanvas.executeNoRedraw();
+		}
 	}
 };
 
 Paint.prototype.utils = {
 	copy: function (object) {
-		// Returns a deep copy of the object
+		// Returns a deep copy of the object, preserving arrays and functions
+		if (Array.isArray(object)) {
+			var copiedArray = [];
+			for (var i = 0; i < object.length; i++) {
+				copiedArray[i] = (object[i] !== null && typeof object[i] == "object") ? this.copy(object[i]) : object[i];
+			}
+			return copiedArray;
+		}
+		if (object === null || typeof object != "object") return object;
 		var copied_object = {};
 		for (var key in object) {
-			if (typeof object[key] == "object") {
+			if (object[key] !== null && typeof object[key] == "object") {
 				copied_object[key] = this.copy(object[key]);
 			} else {
 				copied_object[key] = object[key];
@@ -5858,12 +6623,14 @@ Paint.prototype.utils = {
 	merge: function (targetobject, object) {
 		// All undefined keys from targetobject will be filled
 		// by those of object (goes deep)
-		if (typeof targetobject != "object") {
+		if (targetobject === null || typeof targetobject != "object") {
 			targetobject = {};
 		}
 
 		for (var key in object) {
-			if (typeof object[key] == "object") {
+			if (Array.isArray(object[key])) {
+				if (!Array.isArray(targetobject[key])) targetobject[key] = object[key].slice();
+			} else if (object[key] !== null && typeof object[key] == "object") {
 				targetobject[key] = this.merge(targetobject[key], object[key]);
 			} else if (typeof targetobject[key] == "undefined") {
 				targetobject[key] = object[key];
@@ -5991,4 +6758,6 @@ EventDispatcher.prototype = {
 };
 
 EventDispatcher.prototype.apply(Paint.prototype);
+
+
 

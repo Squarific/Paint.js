@@ -10,13 +10,193 @@
 		<title>Paint demo</title>
 		<meta name="viewport" content="width=device-width">
 		<meta name="description" content="Squarific Paint.">
+		<style>
+			.control-button.demo-text-button {
+				padding:5px 8px;
+				font-size:12px;
+				color:#222;
+			}
+			#demo-layers {
+				position:absolute;
+				top:8px;
+				right:8px;
+				z-index:101;
+				min-width:132px;
+				padding:6px;
+				border:1px solid #b8c2cc;
+				border-radius:4px;
+				background:rgba(255,255,255,0.94);
+				font:12px Verdana, Geneva, sans-serif;
+				color:#222;
+			}
+			#demo-layers .demo-layers-title {
+				font-weight:bold;
+				margin-bottom:4px;
+			}
+			#demo-layers .demo-layer-row {
+				display:flex;
+				align-items:center;
+				gap:6px;
+				padding:3px 4px;
+				border-radius:3px;
+				cursor:pointer;
+			}
+			#demo-layers .demo-layer-row.active {
+				background:#dbe7f3;
+				font-weight:bold;
+			}
+			#demo-layers .demo-layer-vis {
+				min-width:38px;
+				padding:1px 4px;
+				font-size:11px;
+				cursor:pointer;
+			}
+		</style>
 	</head>
 	<body style="position:relative; padding:0; margin:0; min-height: 100%;">
 		<div id="fullscreen" style="position:absolute; left:0; right:0; top:0; bottom:0;"></div>
+		<div id="demo-layers" aria-label="Layers"></div>
 		<script src="jquery.js"></script>
 		<script src="Paint.min.js"></script>
 		<script type="text/javascript">
 			var paint = new Paint(document.getElementById("fullscreen"));
+
+			// The standalone demo has no server, so keep a small local undo/redo
+			// history. Networked apps should forward these events to their server
+			// and update the paint state when the server confirms instead.
+			var resetDemoHistory = function () {};
+			(function () {
+				var undoStack = [];
+				var redoStack = [];
+				var nextPathId = 1;
+
+				function pushHistory(entry) {
+					undoStack.push(entry);
+					redoStack.length = 0;
+				}
+
+				resetDemoHistory = function () {
+					undoStack.length = 0;
+					redoStack.length = 0;
+				};
+
+				// Finalize streamed paths locally since there is no server to acknowledge them.
+				paint.addEventListener("enduserpath", function (event) {
+					event.removePath(true, "demo-path-" + (nextPathId++));
+					var path = paint.publicdrawings[paint.publicdrawings.length - 1];
+					if (path) pushHistory({ kind: "public", drawing: path });
+				});
+
+				paint.addEventListener("userdrawing", function (event) {
+					pushHistory({ kind: "local", drawing: event.drawing });
+				});
+
+				paint.addEventListener("fillwarning", function (event) {
+					event.confirm();
+				});
+
+				paint.addEventListener("undo", function () {
+					if (!undoStack.length) return;
+					var entry = undoStack.pop();
+					if (entry.kind === "local") {
+						paint.removeLocalDrawing(entry.drawing);
+					} else {
+						var id = entry.drawing.id != null ? entry.drawing.id : entry.drawing.socketid;
+						paint.undodrawings(id, false);
+					}
+					redoStack.push(entry);
+				});
+
+				paint.addEventListener("redo", function () {
+					if (!redoStack.length) return;
+					var entry = redoStack.pop();
+					if (entry.kind === "local") {
+						paint.drawDrawing("local", entry.drawing);
+						paint.localDrawings.push(entry.drawing);
+					} else {
+						paint.addPublicDrawing(entry.drawing);
+					}
+					undoStack.push(entry);
+				});
+			})();
+
+			// Demo-only layer panel built on the public layer API.
+			var renderDemoLayers = function () {};
+			(function () {
+				var panel = document.getElementById("demo-layers");
+
+				function render() {
+					while (panel.firstChild) panel.removeChild(panel.firstChild);
+
+					var title = document.createElement("div");
+					title.className = "demo-layers-title";
+					title.textContent = "Layers";
+					panel.appendChild(title);
+
+					for (var i = 0; i < paint.layerOrder.length; i++) {
+						(function (id) {
+							var state = paint.layerStates[id];
+							if (!state) return;
+
+							var row = document.createElement("div");
+							row.className = "demo-layer-row" + (id === paint.activeLayerId ? " active" : "");
+							row.setAttribute("data-layer-id", id);
+
+							var vis = document.createElement("button");
+							vis.type = "button";
+							vis.className = "demo-layer-vis";
+							var visible = paint.isLayerVisible(id);
+							vis.textContent = visible ? "Hide" : "Show";
+							vis.title = visible ? "Hide layer" : "Show layer";
+							vis.addEventListener("click", function (event) {
+								event.stopPropagation();
+								paint.setLayerVisible(id, !paint.isLayerVisible(id));
+								render();
+							});
+
+							var name = document.createElement("span");
+							name.textContent = state.name || ("Layer " + (id + 1));
+
+							row.appendChild(vis);
+							row.appendChild(name);
+							row.addEventListener("click", function () {
+								paint.setActiveLayer(id);
+								render();
+							});
+							panel.appendChild(row);
+						})(paint.layerOrder[i]);
+					}
+				}
+
+				renderDemoLayers = render;
+				render();
+			})();
+
+			// Demo-only toolbar buttons added through the configurable toolbar API.
+			paint.addControl({
+				name: "save",
+				type: "button",
+				classAppend: "demo-text-button ",
+				text: "Save PNG",
+				title: "Download the current view as a PNG",
+				action: function () {
+					paint.saveImage("paint-demo.png");
+				}
+			});
+			paint.addControl({
+				name: "clear",
+				type: "button",
+				classAppend: "demo-text-button ",
+				text: "Clear",
+				title: "Clear all layers",
+				action: function () {
+					if (window.confirm("Clear all layers?")) {
+						paint.clear();
+						resetDemoHistory();
+						renderDemoLayers();
+					}
+				}
+			});
 		</script>
 	</body>
 </html>
