@@ -9,6 +9,9 @@
 	this.scale = [1, 1]; // Used for horizontal and vertical mirror
 	this.rotation = 0; // Rotation in degrees
 	this.textRotation = this.normalizeTextRotation(this.settings.textRotation);
+	this.textFontFamily = this.normalizeTextFontFamily(this.settings.textFontFamily);
+	this.textBold = !!this.settings.textBold;
+	this.textItalic = !!this.settings.textItalic;
 	
 	this.frames = []; // The frames that will be displayed
 	// Contains objects of the form: {leftTop: [0,0], width: 500, height: 100, shift: 200, opacity: 0.4}
@@ -43,6 +46,7 @@
 		}
 	}
 	this.syncTextRotationControl();
+	this.syncTextFormatControls();
 
 	this.addCoordDom(container);
 	if (this.settings.showGrid) this.setGridVisible(true);
@@ -112,6 +116,9 @@ Paint.prototype.defaultSettings = {
 	maxLineLength: 200,
 	brushSizeInput: "slider",
 	textRotation: 0,
+	textFontFamily: "sans-serif",
+	textBold: false,
+	textItalic: false,
 	showGrid: false,
 	gridSize: 50,
 	gridColor: "rgba(0, 0, 0, 0.25)",
@@ -474,6 +481,12 @@ Paint.prototype.setRotation = function setRotation (value) {
 	});
 };
 
+Paint.prototype.TEXT_FONT_STACKS = {
+	"sans-serif": "Verdana, Geneva, sans-serif",
+	"serif": "serif",
+	"monospace": "monospace"
+};
+
 Paint.prototype.normalizeTextRotation = function normalizeTextRotation (value) {
 	value = Number(value);
 	if (!isFinite(value)) return 0;
@@ -483,6 +496,26 @@ Paint.prototype.normalizeTextRotation = function normalizeTextRotation (value) {
 	return value;
 };
 
+Paint.prototype.normalizeTextFontFamily = function normalizeTextFontFamily (value) {
+	if (typeof value === "string") {
+		value = value.toLowerCase();
+		if (Object.prototype.hasOwnProperty.call(this.TEXT_FONT_STACKS, value)) return value;
+	}
+	return "sans-serif";
+};
+
+Paint.prototype.getTextFontStack = function getTextFontStack (fontFamily) {
+	var normalized = this.normalizeTextFontFamily(fontFamily);
+	return this.TEXT_FONT_STACKS[normalized];
+};
+
+Paint.prototype.buildTextFont = function buildTextFont (size, fontFamily, bold, italic) {
+	var font = "";
+	if (italic) font += "italic ";
+	if (bold) font += "bold ";
+	return font + size + "px " + this.getTextFontStack(fontFamily);
+};
+
 Paint.prototype.syncTextRotationControl = function syncTextRotationControl () {
 	var control = this.controls && this.controls.byName && this.controls.byName["text-rotation"];
 	if (!control) return;
@@ -490,18 +523,77 @@ Paint.prototype.syncTextRotationControl = function syncTextRotationControl () {
 	if (control.integerOutput) control.integerOutput.textContent = Math.round(this.textRotation) + "°";
 };
 
+Paint.prototype.syncTextFormatControls = function syncTextFormatControls () {
+	var controls = this.controls && this.controls.byName;
+	if (!controls) return;
+	var fontControl = controls["text-font"];
+	if (fontControl && fontControl.input) fontControl.input.value = this.textFontFamily;
+	var boldControl = controls["text-bold"];
+	if (boldControl && typeof boldControl.setValue === "function") boldControl.setValue(this.textBold);
+	var italicControl = controls["text-italic"];
+	if (italicControl && typeof italicControl.setValue === "function") italicControl.setValue(this.textItalic);
+};
+
+Paint.prototype.redrawTextPreview = function redrawTextPreview () {
+	if (this.textToolInput && this.lastMovePoint) {
+		this.drawTextPreview(this.textToolInput.value, this.lastMovePoint[0], this.lastMovePoint[1]);
+	}
+};
+
+Paint.prototype.dispatchTextFormatChange = function dispatchTextFormatChange () {
+	this.dispatchEvent({
+		type: "textformatchange",
+		fontFamily: this.textFontFamily,
+		bold: this.textBold,
+		italic: this.textItalic
+	});
+};
+
 Paint.prototype.setTextRotation = function setTextRotation (value) {
 	this.textRotation = this.normalizeTextRotation(value);
 	this.settings.textRotation = this.textRotation;
 	this.syncTextRotationControl();
-	if (this.textToolInput && this.lastMovePoint) {
-		this.drawTextPreview(this.textToolInput.value, this.lastMovePoint[0], this.lastMovePoint[1]);
-	}
+	this.redrawTextPreview();
 	this.dispatchEvent({
 		type: "textrotationchange",
 		rotation: this.textRotation
 	});
 	return this.textRotation;
+};
+
+Paint.prototype.setTextFontFamily = function setTextFontFamily (value) {
+	this.textFontFamily = this.normalizeTextFontFamily(value);
+	this.settings.textFontFamily = this.textFontFamily;
+	this.syncTextFormatControls();
+	this.redrawTextPreview();
+	this.dispatchTextFormatChange();
+	return this.textFontFamily;
+};
+
+Paint.prototype.setTextBold = function setTextBold (value) {
+	this.textBold = !!value;
+	this.settings.textBold = this.textBold;
+	this.syncTextFormatControls();
+	this.redrawTextPreview();
+	this.dispatchTextFormatChange();
+	return this.textBold;
+};
+
+Paint.prototype.setTextItalic = function setTextItalic (value) {
+	this.textItalic = !!value;
+	this.settings.textItalic = this.textItalic;
+	this.syncTextFormatControls();
+	this.redrawTextPreview();
+	this.dispatchTextFormatChange();
+	return this.textItalic;
+};
+
+Paint.prototype.toggleTextBold = function toggleTextBold () {
+	return this.setTextBold(!this.textBold);
+};
+
+Paint.prototype.toggleTextItalic = function toggleTextItalic () {
+	return this.setTextItalic(!this.textItalic);
 };
 
 Paint.prototype.drawTextPreview = function drawTextPreview (text, x, y) {
@@ -512,7 +604,7 @@ Paint.prototype.drawTextPreview = function drawTextPreview (text, x, y) {
 	context.save();
 	var textClip = this.getSelectionClip();
 	if (textClip) this.applyScreenClip(context, textClip);
-	context.font = (this.current_size * this.local.zoom) + "px Verdana, Geneva, sans-serif";
+	context.font = this.buildTextFont(this.current_size * this.local.zoom, this.textFontFamily, this.textBold, this.textItalic);
 	if (this.current_color && this.current_color.type === "gradient") {
 		context.fillStyle = this.current_color[0] ? this.current_color[0].color.toRgbString() : "#000000";
 	} else {
@@ -4893,9 +4985,9 @@ Paint.prototype.changeTool = function changeTool (tool) {
 	for (var name in this.controls.byName)
 		this.controls.byName[name].input.classList.remove("paint-selected-tool");
 
-	var textRotationControl = this.controls.byName["text-rotation"];
-	if (textRotationControl && textRotationControl.containerAppend) {
-		this.updateControlVisibility("text-rotation");
+	var controlDefinitions = this.controls.controls || [];
+	for (var controlIndex = 0; controlIndex < controlDefinitions.length; controlIndex++) {
+		if (controlDefinitions[controlIndex].tool) this.updateControlVisibility(controlDefinitions[controlIndex].name);
 	}
 
 	this.controls.byName[tool].input.classList.add("paint-selected-tool");
@@ -4914,7 +5006,13 @@ Paint.prototype.updateControlVisibility = function updateControlVisibility (name
 	if (!control || !control.containerAppend) return;
 
 	var visible = this.isControlVisible(name);
-	if (name === "text-rotation") visible = visible && this.current_tool === "text";
+	var definitions = this.controls.controls || [];
+	for (var k = 0; k < definitions.length; k++) {
+		if (definitions[k].name === name && definitions[k].tool) {
+			visible = visible && this.current_tool === definitions[k].tool;
+			break;
+		}
+	}
 
 	var element = control.containerAppend;
 	var next = element.nextSibling;
@@ -5158,8 +5256,41 @@ Paint.prototype.createControlArray = function createControlArray () {
 		min: -180,
 		max: 180,
 		value: this.textRotation,
+		tool: "text",
 		title: "Rotation of new text in degrees",
 		action: this.setTextRotation.bind(this)
+	}, {
+		name: "text-font",
+		type: "select",
+		classAppend: "text-font ",
+		text: "Font",
+		title: "Font family for new text",
+		tool: "text",
+		options: [
+			{ value: "sans-serif", label: "Sans-serif" },
+			{ value: "serif", label: "Serif" },
+			{ value: "monospace", label: "Monospace" }
+		],
+		value: this.textFontFamily,
+		action: this.setTextFontFamily.bind(this)
+	}, {
+		name: "text-bold",
+		type: "toggle",
+		classAppend: "text-format-button text-bold-button ",
+		text: "B",
+		title: "Bold",
+		tool: "text",
+		value: this.textBold,
+		action: this.setTextBold.bind(this)
+	}, {
+		name: "text-italic",
+		type: "toggle",
+		classAppend: "text-format-button text-italic-button ",
+		text: "I",
+		title: "Italic",
+		tool: "text",
+		value: this.textItalic,
+		action: this.setTextItalic.bind(this)
 	}, {
 		name: "zoom-in",
 		type: "button",
@@ -6231,7 +6362,10 @@ Paint.prototype.tools = {
 				y: Math.round(paint.local.leftTopY + (scaledCoords[1] / paint.local.zoom)),
 				size: paint.current_size,
 				color: paint.current_color,
-				rotation: paint.textRotation || 0
+				rotation: paint.textRotation || 0,
+				fontFamily: paint.textFontFamily,
+				bold: !!paint.textBold,
+				italic: !!paint.textItalic
 			});
 			paint.textToolInput.value = "";
 			paint.lastToolText = "";
@@ -6445,10 +6579,11 @@ Paint.prototype.drawFunctions = {
 	text: function (context, drawing, tiledCanvas) {
 		var rotation = typeof drawing.rotation === "number" && isFinite(drawing.rotation) ? drawing.rotation : 0;
 		var color = drawing.color && typeof drawing.color.toRgbString === "function" ? drawing.color.toRgbString() : tinycolor(drawing.color || "#000000").toRgbString();
+		var font = this.buildTextFont(drawing.size, drawing.fontFamily, drawing.bold, drawing.italic);
 
 		context.save();
 		if (drawing.clip) this.applyWorldClip(context, drawing.clip);
-		context.font = drawing.size + "px Verdana, Geneva, sans-serif";
+		context.font = font;
 		context.fillStyle = color;
 		if (rotation) {
 			context.translate(drawing.x, drawing.y);
@@ -6464,7 +6599,7 @@ Paint.prototype.drawFunctions = {
 			// and that doesnt have a meastureText function that actually returns
 			// valid data, so we need to create a hidden context
 			var hiddenContext = document.createElement("canvas").getContext("2d");
-			hiddenContext.font = drawing.size + "px Verdana, Geneva, sans-serif";
+			hiddenContext.font = font;
 			var textWidth = hiddenContext.measureText(drawing.text).width;
 
 			if (rotation) {

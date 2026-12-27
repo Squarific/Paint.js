@@ -69,6 +69,40 @@
 	order:4;
 }
 
+.control-select {
+	display:inline-flex;
+	align-items:center;
+	gap:4px;
+}
+
+.control-select-label {
+	font-size:12px;
+	color:#333;
+	white-space:nowrap;
+}
+
+.control-select-input {
+	font:inherit;
+	padding:4px 6px;
+	border:1px solid #bbb;
+	border-radius:2px;
+	background:#f5f5f5;
+	color:#222;
+}
+
+.control-button.text-format-button {
+	min-width:28px;
+	padding:4px 8px;
+	border:0;
+	font-family:Georgia, "Times New Roman", serif;
+	font-weight:700;
+	text-align:center;
+}
+
+.control-button.text-italic-button {
+	font-style:italic;
+}
+
 .control-container {
 	position:relative;
 	z-index:100;

@@ -228,6 +228,88 @@ Controls.prototype.constructors.text = function createTextInput (control) {
 	}
 };
 
+Controls.prototype.constructors.select = function createSelectInput (control) {
+	var wrapper = document.createElement("label");
+	wrapper.className = (control.classAppend || "") + "control-select";
+	if (control.name)
+		wrapper.setAttribute("data-control-name", control.name);
+
+	if (control.text) {
+		var label = wrapper.appendChild(document.createElement("span"));
+		label.className = "control-select-label";
+		label.textContent = control.text;
+	}
+
+	var select = document.createElement("select");
+	select.className = "control-select-input";
+	if (control.title) {
+		select.title = control.title;
+		select.setAttribute("aria-label", control.title);
+	} else if (control.text) {
+		select.setAttribute("aria-label", control.text);
+	}
+
+	var options = control.options || [];
+	for (var k = 0; k < options.length; k++) {
+		var option = options[k];
+		var optionElement = select.appendChild(document.createElement("option"));
+		if (typeof option === "string") {
+			optionElement.value = option;
+			optionElement.textContent = option;
+		} else {
+			optionElement.value = option.value;
+			optionElement.textContent = typeof option.label !== "undefined" ? option.label : option.value;
+		}
+	}
+	if (typeof control.value !== "undefined") select.value = control.value;
+	select.addEventListener("change", function () {
+		control.action(select.value);
+	});
+	wrapper.appendChild(select);
+
+	return {
+		input: select,
+		containerAppend: wrapper
+	}
+};
+
+Controls.prototype.constructors.toggle = function createToggleInput (control) {
+	var input = document.createElement("button");
+	input.type = "button";
+	input.className = (control.classAppend || "") + "control-button";
+	if (control.name)
+		input.setAttribute("data-control-name", control.name);
+	if (control.text)
+		input.textContent = control.text;
+	if (control.title) {
+		input.title = control.title;
+		input.setAttribute("aria-label", control.title);
+	}
+
+	var state = !!control.value;
+	function syncState () {
+		input.setAttribute("aria-pressed", state ? "true" : "false");
+		input.classList.toggle("paint-toggle-active", state);
+	}
+	input.addEventListener("click", function (event) {
+		event.preventDefault();
+		state = !state;
+		syncState();
+		control.action(state);
+	});
+	syncState();
+
+	return {
+		input: input,
+		containerAppend: input,
+		setValue: function (value) {
+			state = !!value;
+			syncState();
+			return state;
+		}
+	}
+};
+
 Controls.prototype.constructors.color = function createColorInput (control) {
 	// Create the actual input field
 	var input = document.createElement("input");

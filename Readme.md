@@ -42,6 +42,9 @@ var paint = new Paint(container, {
 	maxLineLength: 200,
 	brushSizeInput: "number",              // "slider" (default) or "number"
 	textRotation: 0,                       // Text angle in degrees
+	textFontFamily: "sans-serif",          // "sans-serif" (default), "serif" or "monospace"
+	textBold: false,                       // New text is bold
+	textItalic: false,                     // New text is italic
 	showGrid: false,                       // Show a grid overlay
 	gridSize: 50,                          // Grid spacing in world units
 	gridColor: "rgba(0, 0, 0, 0.25)",
@@ -83,9 +86,9 @@ paint.setControlVisible("importimage", true);
 paint.isControlVisible("importimage");
 ```
 
-- Control types are the built-in `Controls` types: `button`, `integer`, `text`, `color`, and `gradient`. A custom control can also set `before: "control-name"` instead of passing the second argument to `addControl`.
+- Control types are the built-in `Controls` types: `button`, `toggle`, `select`, `integer`, `text`, `color`, and `gradient`. A custom control can also set `before: "control-name"` instead of passing the second argument to `addControl`.
 - `addControl` returns `false` for missing/duplicate names; names must be unique.
-- Hidden controls remain in `paint.controls.byName`, so they can be shown again or used programmatically. The `text-rotation` control is additionally hidden unless the Text tool is active.
+- Hidden controls remain in `paint.controls.byName`, so they can be shown again or used programmatically. Controls marked with `tool: "text"` (`text-rotation`, `text-font`, `text-bold`, `text-italic`) are additionally hidden unless the Text tool is active.
 - The demo's **Save PNG**, **Clear**, and layer panel are built on these public APIs rather than core toolbar entries.
 - Color controls hide/show their Spectrum replacer together with the original input.
 
@@ -196,11 +199,14 @@ Text:
 	size: int,
 	color: string,
 	rotation: number,           // Optional: degrees, 0 when omitted
+	fontFamily: string,         // Optional: "sans-serif", "serif" or "monospace"; omitted keeps the legacy Verdana sans-serif stack
+	bold: boolean,              // Optional: bold text; omitted/false renders regular
+	italic: boolean,            // Optional: italic text; omitted/false renders upright
 	layer: int
 }
 ```
 
-Text rotation can be changed with `paint.setTextRotation(degrees)` or the `textRotation` setting. With the text tool active, the toolbar shows a **Text angle** control (slider with -/+ buttons); it is hidden for other tools so it does not clutter the toolbar. The angle applies to new text drawings and is stored on the drawing so all clients render it the same way, and the live preview updates as you change it.
+Text rotation can be changed with `paint.setTextRotation(degrees)` or the `textRotation` setting. Font family, bold and italic can be changed with `paint.setTextFontFamily("sans-serif" | "serif" | "monospace")`, `paint.setTextBold(boolean)`, `paint.setTextItalic(boolean)` or the corresponding settings. With the text tool active, the toolbar shows the **Text angle**, font family, bold and italic controls; they are hidden for other tools so they do not clutter the toolbar. The options apply to new text drawings and are stored on the drawing so all clients render them the same way, and the live preview updates as you change them. Drawings that omit the new optional fields keep rendering with the legacy default font.
 
 Blend (smudge):
 
