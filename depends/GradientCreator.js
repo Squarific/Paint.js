@@ -1,6 +1,6 @@
 /*
 	LICENSE: MIT
-	Author: Filip Smets
+	Author: Avery Smets
 */
 
 /*
