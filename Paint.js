@@ -1,4 +1,4 @@
-function Paint (container, settings) {
+﻿function Paint (container, settings) {
 	this.eventHandlers = {};
 	this.settings = this.utils.merge(this.utils.copy(settings), this.defaultSettings);
 
@@ -57,9 +57,15 @@ function Paint (container, settings) {
 	this.localDrawings = [];
 	this.paths = {};
 	this.localUserPaths = [];
+	this.eraserPreviews = [];
 	this.patchImages = {};
 	this.movePlacement = null;
 	this.imagePlacement = null;
+	this.selection = null;
+	this.selectionCreate = null;
+	this.selectionTransform = null;
+	this.selectionWindowHandlers = null;
+	this._lastSelectionEventHandled = null;
 
 	// Drawings that have not yet finalized
 	// The server still has to write them to image
@@ -111,7 +117,12 @@ Paint.prototype.defaultSettings = {
 	gridColor: "rgba(0, 0, 0, 0.25)",
 	gridLineWidth: 1,
 	hiddenControls: [],
-	customControls: []
+	customControls: [],
+	storageKeys: {
+		shortcuts: "paintjs-keybindings",
+		palette: "paintjs-palette",
+		colorModel: "paintjs-color-model"
+	}
 };
 
 Paint.prototype.defaultShortcuts = [
@@ -132,7 +143,11 @@ Paint.prototype.defaultShortcuts = [
 	{ id: "toggleAdvancedOptions", label: "Toggle advanced options", key: 65 }
 ];
 
-Paint.prototype.SHORTCUT_STORAGE_KEY = "paintjs-keybindings";
+Paint.prototype.getStorageKey = function getStorageKey (name) {
+	var keys = this.settings && this.settings.storageKeys;
+	if (keys && typeof keys[name] !== "undefined") return keys[name];
+	return this.defaultSettings.storageKeys[name];
+};
 
 Paint.prototype.normalizeShortcutKey = function normalizeShortcutKey (key) {
 	key = parseInt(key, 10);
@@ -167,9 +182,12 @@ Paint.prototype.loadShortcuts = function loadShortcuts () {
 	}
 
 	var stored = null;
+	var storageKey = this.getStorageKey("shortcuts");
 	try {
-		var raw = localStorage.getItem(this.SHORTCUT_STORAGE_KEY);
-		if (raw) stored = JSON.parse(raw);
+		if (storageKey) {
+			var raw = localStorage.getItem(storageKey);
+			if (raw) stored = JSON.parse(raw);
+		}
 	} catch (e) {
 		stored = null;
 	}
@@ -224,8 +242,10 @@ Paint.prototype.loadShortcuts = function loadShortcuts () {
 };
 
 Paint.prototype.saveShortcuts = function saveShortcuts () {
+	var storageKey = this.getStorageKey("shortcuts");
+	if (!storageKey) return;
 	try {
-		localStorage.setItem(this.SHORTCUT_STORAGE_KEY, JSON.stringify(this.shortcuts));
+		localStorage.setItem(storageKey, JSON.stringify(this.shortcuts));
 	} catch (e) {
 		console.error("Could not save keybindings", e);
 	}
@@ -289,8 +309,10 @@ Paint.prototype.resetKeybindings = function resetKeybindings () {
 		var def = this.defaultShortcuts[k];
 		this.shortcuts[def.id] = def.key;
 	}
+	var storageKey = this.getStorageKey("shortcuts");
+	if (!storageKey) return;
 	try {
-		localStorage.removeItem(this.SHORTCUT_STORAGE_KEY);
+		localStorage.removeItem(storageKey);
 	} catch (e) {
 		console.error("Could not reset keybindings", e);
 	}
@@ -488,6 +510,8 @@ Paint.prototype.drawTextPreview = function drawTextPreview (text, x, y) {
 	if (!text) return;
 
 	context.save();
+	var textClip = this.getSelectionClip();
+	if (textClip) this.applyScreenClip(context, textClip);
 	context.font = (this.current_size * this.local.zoom) + "px Verdana, Geneva, sans-serif";
 	if (this.current_color && this.current_color.type === "gradient") {
 		context.fillStyle = this.current_color[0] ? this.current_color[0].color.toRgbString() : "#000000";
@@ -726,8 +750,11 @@ Paint.prototype.getDrawingLayerState = function getDrawingLayerState (drawing) {
 Paint.prototype.setActiveLayer = function setActiveLayer (layerId) {
 	var id = parseInt(layerId, 10);
 	if (isNaN(id) || !this.layerStates[id]) return false;
-	if (this.activeLayerId !== id && this.movePlacement) this.cancelMovePlacement();
-	if (this.activeLayerId !== id && this.imagePlacement) this.cancelImagePlacement();
+	if (this.activeLayerId !== id) {
+		this.clearSelection();
+		if (this.movePlacement) this.cancelMovePlacement();
+		if (this.imagePlacement) this.cancelImagePlacement();
+	}
 	this.activeLayerId = id;
 	return true;
 };
@@ -755,7 +782,15 @@ Paint.prototype.setLayerVisible = function setLayerVisible (layerId, visible) {
 			state.local.redrawOnce();
 		}
 	}
+	if (!visible && id === this.activeLayerId) {
+		if (this.selectionTransform) this.cancelSelectionTransform();
+		if (this.selectionCreate) this.cancelSelectionCreate();
+		if (this.movePlacement) this.cancelMovePlacement();
+		if (this.imagePlacement) this.cancelImagePlacement();
+	}
 	this.redrawPaths();
+	if (this.current_tool === "select") this.refreshSelectionOverlay();
+	if (this.selection) this.dispatchSelectionChange();
 };
 
 Paint.prototype.showAllLayers = function showAllLayers () {
@@ -766,11 +801,14 @@ Paint.prototype.showAllLayers = function showAllLayers () {
 		this.setLayerCanvasVisibility(state, true);
 	}
 	this.redrawPaths();
+	if (this.current_tool === "select") this.refreshSelectionOverlay();
+	if (this.selection) this.dispatchSelectionChange();
 };
 
 Paint.prototype.setLayers = function setLayers (layers) {
 	if (!layers || !layers.length) return;
 
+	var previousActiveLayerId = this.activeLayerId;
 	var oldActiveState = this.getActiveLayerState();
 	var view = oldActiveState ? {
 		leftTopX: oldActiveState.public.leftTopX,
@@ -800,6 +838,11 @@ Paint.prototype.setLayers = function setLayers (layers) {
 				if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
 				var idx = this.canvasArray.indexOf(canvas);
 				if (idx !== -1) this.canvasArray.splice(idx, 1);
+			}
+			for (var previewIndex = this.eraserPreviews.length - 1; previewIndex >= 0; previewIndex--) {
+				if (this.eraserPreviews[previewIndex].layerState === stale) {
+					this.eraserPreviews.splice(previewIndex, 1);
+				}
 			}
 			delete this.layerStates[existingIdNum];
 			delete this.hiddenLayers[existingIdNum];
@@ -839,6 +882,18 @@ Paint.prototype.setLayers = function setLayers (layers) {
 
 	if (!this.layerStates[this.activeLayerId]) {
 		this.activeLayerId = newIds[0];
+	}
+
+	if (this.selection && (this.selection.layerId !== this.activeLayerId || !this.layerStates[this.selection.layerId])) {
+		this.clearSelection();
+	} else if (this.activeLayerId !== previousActiveLayerId) {
+		this.clearSelection();
+	}
+	if (this.movePlacement && (this.movePlacement.layerId !== this.activeLayerId || !this.layerStates[this.movePlacement.layerId])) {
+		this.cancelMovePlacement();
+	}
+	if (this.imagePlacement && (this.imagePlacement.layerId !== this.activeLayerId || !this.layerStates[this.imagePlacement.layerId])) {
+		this.cancelImagePlacement();
 	}
 
 	// Put all layer canvases in stacking order right below the frames canvas
@@ -1017,6 +1072,7 @@ Paint.prototype.newCanvasOnTop = function newCanvasOnTop (name) {
 
 // Resets the paint (background, position, paths, ...)
 Paint.prototype.clear = function clear () {
+	this.clearSelection();
 	if (this.movePlacement) this.cancelMovePlacement();
 	if (this.imagePlacement) this.cancelImagePlacement();
 	if (this.curvePoints) this.cancelCurveTool();
@@ -1040,6 +1096,7 @@ Paint.prototype.clear = function clear () {
 
 	this.paths = {};
 	this.localUserPaths = [];
+	this.eraserPreviews = [];
 	this.localDrawings = [];
 	this.publicdrawings = [];
 
@@ -1070,6 +1127,7 @@ Paint.prototype.goto = function goto (worldX, worldY) {
 
 	this.redrawPaths();
 	this.redrawFrames();
+	if (this.current_tool === "select") this.refreshSelectionOverlay();
 	this.redrawGrid();
 	this.dispatchEvent({
 		type: "move",
@@ -1079,6 +1137,7 @@ Paint.prototype.goto = function goto (worldX, worldY) {
 };
 
 Paint.prototype.finalizeAll = function finalizeAll (amountToKeep) {
+	this.clearSelection();
 	var keep = amountToKeep || 0;
 	var finalizeCount = this.publicdrawings.length - keep;
 	if (finalizeCount < 0) finalizeCount = 0;
@@ -1105,6 +1164,7 @@ Paint.prototype.finalizeAll = function finalizeAll (amountToKeep) {
 		var state = this.layerStates[this.layerOrder[k]];
 		if (state) this.reapplyBackgroundDrawings(state);
 	}
+	this.reapplyActiveEraserPreviews();
 };
 
 Paint.prototype.createCanvas = function createCanvas (name) {
@@ -1126,6 +1186,10 @@ Paint.prototype.resize = function resize () {
 
 	for (var k = 0; k < this.boundingBoxList.length; k++) {
 		this.boundingBoxList[k].boundingBoxCache = this.boundingBoxList[k].getBoundingClientRect();
+	}
+	if (this.effectsCanvas && this.effectsCanvasCtx) {
+		if (this.current_tool === "select") this.refreshSelectionOverlay();
+		if (this.selection) this.dispatchSelectionChange();
 	}
 };
 
@@ -1161,6 +1225,20 @@ Paint.prototype.keydown = function keydown (event) {
 		return;
 	}
 
+	if (this.movePlacement && key == 13 && event.target == document.body) {
+		this.finishMovePlacement();
+		event.preventDefault();
+		return;
+	}
+
+	if (this.current_tool === "select" && key == 27 &&
+	    (this.selectionTransform || this.selectionCreate || this.selection)) {
+		if (this.handleSelectionCancel()) {
+			event.preventDefault();
+			return;
+		}
+	}
+
 	if(this.brushing || this.shortcutsDisabled){
 		return;
 	}
@@ -1185,6 +1263,30 @@ Paint.prototype.keydown = function keydown (event) {
 				event.preventDefault();
 				return;
 			}
+		}
+
+		if (this.selection && !this.selectionCreate && !this.selectionTransform &&
+		    !this.movePlacement && !this.imagePlacement) {
+			if ((key == 46 || key == 8) && !event.ctrlKey && !event.altKey && !event.metaKey) {
+				this.deleteSelection();
+				event.preventDefault();
+				return;
+			}
+			if (this.current_tool === "select" && key >= 37 && key <= 40 &&
+			    !event.ctrlKey && !event.altKey && !event.metaKey) {
+				var nudgeStep = event.shiftKey ? 10 : 1;
+				var nudgeX = key == 37 ? -nudgeStep : (key == 39 ? nudgeStep : 0);
+				var nudgeY = key == 38 ? -nudgeStep : (key == 40 ? nudgeStep : 0);
+				this.nudgeSelection(nudgeX, nudgeY);
+				event.preventDefault();
+				return;
+			}
+		}
+
+		if (this.current_tool === "select" && this.selection && key == 18) {
+			this.altPressed = true;
+			event.preventDefault();
+			return;
 		}
 
 		if ( event.ctrlKey && (key == 32 || this.keyMap[32])) {
@@ -1381,30 +1483,14 @@ Paint.prototype._redrawPaths = function _redrawPaths () {
 
 	for (var pathId in this.paths) {
 		if (!this.isLayerVisible(this.paths[pathId].layer)) continue;
-		if (this.paths[pathId].erase) this.drawEraserPreview(this.paths[pathId]);
-		else this.drawPath(this.paths[pathId]);
+		// Eraser paths render their cutout directly on the target layer.
+		if (!this.paths[pathId].erase) this.drawPath(this.paths[pathId]);
 	}
 
 	for (var pathId = 0; pathId < this.localUserPaths.length; pathId++) {
 		if (!this.isLayerVisible(this.localUserPaths[pathId].layer)) continue;
-		if (this.localUserPaths[pathId].erase) this.drawEraserPreview(this.localUserPaths[pathId]);
-		else this.drawPath(this.localUserPaths[pathId]);
+		if (!this.localUserPaths[pathId].erase) this.drawPath(this.localUserPaths[pathId]);
 	}
-};
-
-Paint.prototype.drawEraserPreview = function drawEraserPreview (path) {
-	if (!path.points || !path.points.length) return;
-	var preview = {
-		points: path.points,
-		size: path.size,
-		captype: path.captype,
-		layer: path.layer,
-		color: tinycolor("#7f93a6")
-	};
-	this.pathContext.save();
-	this.pathContext.globalAlpha = 0.5;
-	this.drawPath(preview, this.pathContext);
-	this.pathContext.restore();
 };
 
 Paint.prototype.copyCanvas = function copyCanvas (canvas) {
@@ -1492,6 +1578,7 @@ Paint.prototype.drawEraserPathOnContext = function drawEraserPathOnContext (ctx,
 	if (!path || !path.points || !path.points.length) return;
 
 	ctx.save();
+	if (path.clip) this.applyWorldClip(ctx, path.clip);
 	ctx.globalCompositeOperation = "destination-out";
 	ctx.fillStyle = "#000000";
 	ctx.strokeStyle = "#000000";
@@ -1595,6 +1682,239 @@ Paint.prototype.applyEraserPath = function applyEraserPath (path, layerState) {
 	this.applyEraserToBackgroundLayer(path, layerState);
 };
 
+Paint.prototype.getEraserPreviewState = function getEraserPreviewState (path) {
+	for (var k = 0; k < this.eraserPreviews.length; k++) {
+		if (this.eraserPreviews[k].path === path) return this.eraserPreviews[k];
+	}
+	return null;
+};
+
+Paint.prototype.discardEraserPreview = function discardEraserPreview (path) {
+	for (var k = this.eraserPreviews.length - 1; k >= 0; k--) {
+		if (this.eraserPreviews[k].path === path) {
+			this.eraserPreviews.splice(k, 1);
+			return true;
+		}
+	}
+	return false;
+};
+
+Paint.prototype.isEraserPreviewActive = function isEraserPreviewActive (state) {
+	if (!state || !state.path || !state.path.erase) return false;
+	if (this.layerStates[state.layerState.id] !== state.layerState) return false;
+	for (var k = 0; k < this.eraserPreviews.length; k++) {
+		if (this.eraserPreviews[k] === state) return true;
+	}
+	return false;
+};
+
+Paint.prototype.getOrCreateEraserPreviewState = function getOrCreateEraserPreviewState (path) {
+	if (!path || !path.erase) return null;
+	var state = this.getEraserPreviewState(path);
+	if (state) return this.isEraserPreviewActive(state) ? state : null;
+	var layerState = this.getDrawingLayerState(path);
+	if (!layerState) return null;
+	state = {
+		path: path,
+		layerState: layerState,
+		appliedPointCount: 0,
+		backgroundProgress: {},
+		pendingBackgroundChunks: {}
+	};
+	this.eraserPreviews.push(state);
+	return state;
+};
+
+Paint.prototype.resetEraserPreviewState = function resetEraserPreviewState (state) {
+	state.appliedPointCount = 0;
+	state.backgroundProgress = {};
+};
+
+Paint.prototype.eraseEraserPreviewBackgroundChunk = function eraseEraserPreviewBackgroundChunk (state, chunkX, chunkY, path, appliedPointCount) {
+	var background = state.layerState.background;
+	var chunk = background.chunks[chunkX] && background.chunks[chunkX][chunkY];
+	if (!chunk || chunk === "empty") return false;
+
+	this.captureBaseSnapshot(state.layerState, chunkX, chunkY);
+	this.drawEraserPathOnContext(chunk, path);
+	chunk.hasBeenDrawnOn = true;
+	state.backgroundProgress[chunkX + ":" + chunkY] = appliedPointCount;
+	background.redrawOnce();
+	return true;
+};
+
+Paint.prototype.requestEraserPreviewBackgroundChunk = function requestEraserPreviewBackgroundChunk (state, chunkX, chunkY) {
+	var key = chunkX + ":" + chunkY;
+	if (state.pendingBackgroundChunks[key]) return;
+
+	var background = state.layerState.background;
+	if (typeof background.requestUserChunk !== "function") return;
+
+	state.pendingBackgroundChunks[key] = true;
+	background.requestChunk(chunkX, chunkY, function () {
+		delete state.pendingBackgroundChunks[key];
+		if (!this.isEraserPreviewActive(state)) return;
+		if (!state.path.points || !state.path.points.length) return;
+		this.eraseEraserPreviewBackgroundChunk(state, chunkX, chunkY, state.path, state.path.points.length);
+	}.bind(this));
+};
+
+Paint.prototype.applyEraserPreviewFull = function applyEraserPreviewFull (state) {
+	var path = state.path;
+	var layerState = state.layerState;
+	if (!this.isEraserPreviewActive(state)) return;
+	if (!path.points || !path.points.length) return;
+
+	this.drawPath(path, layerState.public.context, layerState.public);
+
+	var bounds = this.getPathBounds(path);
+	if (bounds) {
+		var background = layerState.background;
+		var chunkSize = background.settings.chunkSize;
+		var border = path.size || 0;
+		var startChunkX = Math.floor((bounds.minX - border) / chunkSize),
+		    endChunkX = Math.ceil((bounds.maxX + border) / chunkSize),
+		    startChunkY = Math.floor((bounds.minY - border) / chunkSize),
+		    endChunkY = Math.ceil((bounds.maxY + border) / chunkSize);
+
+		for (var chunkX = startChunkX; chunkX < endChunkX; chunkX++) {
+			for (var chunkY = startChunkY; chunkY < endChunkY; chunkY++) {
+				var chunk = background.chunks[chunkX] && background.chunks[chunkX][chunkY];
+				if (chunk === "empty") continue;
+				if (!chunk) {
+					this.requestEraserPreviewBackgroundChunk(state, chunkX, chunkY);
+					continue;
+				}
+				this.eraseEraserPreviewBackgroundChunk(state, chunkX, chunkY, path, path.points.length);
+			}
+		}
+	}
+
+	state.appliedPointCount = path.points.length;
+};
+
+Paint.prototype.applyEraserPreviewSliceToBackground = function applyEraserPreviewSliceToBackground (state, slice, pointCount) {
+	var bounds = this.getPathBounds(slice);
+	if (!bounds) return;
+
+	var background = state.layerState.background;
+	var chunkSize = background.settings.chunkSize;
+	var border = slice.size || 0;
+	var startChunkX = Math.floor((bounds.minX - border) / chunkSize),
+	    endChunkX = Math.ceil((bounds.maxX + border) / chunkSize),
+	    startChunkY = Math.floor((bounds.minY - border) / chunkSize),
+	    endChunkY = Math.ceil((bounds.maxY + border) / chunkSize);
+
+	for (var chunkX = startChunkX; chunkX < endChunkX; chunkX++) {
+		for (var chunkY = startChunkY; chunkY < endChunkY; chunkY++) {
+			var key = chunkX + ":" + chunkY;
+			var chunk = background.chunks[chunkX] && background.chunks[chunkX][chunkY];
+			if (chunk === "empty") continue;
+			if (!chunk) {
+				this.requestEraserPreviewBackgroundChunk(state, chunkX, chunkY);
+				continue;
+			}
+
+			var progress = state.backgroundProgress[key];
+			if (progress !== undefined && progress >= pointCount) continue;
+			var pathToApply = progress === undefined ? state.path : slice;
+			var appliedPointCount = progress === undefined ? state.path.points.length : pointCount;
+			this.eraseEraserPreviewBackgroundChunk(state, chunkX, chunkY, pathToApply, appliedPointCount);
+		}
+	}
+};
+
+Paint.prototype.updateEraserPreview = function updateEraserPreview (path) {
+	if (!path || !path.erase || !path.points || !path.points.length) return;
+	var state = this.getOrCreateEraserPreviewState(path);
+	if (!state) return;
+
+	if (state.appliedPointCount > path.points.length) {
+		this.restartEraserPreview(path);
+		return;
+	}
+	if (state.appliedPointCount === 0) {
+		this.applyEraserPreviewFull(state);
+		return;
+	}
+	if (path.points.length <= state.appliedPointCount) return;
+
+	for (var pointIndex = state.appliedPointCount; pointIndex < path.points.length; pointIndex++) {
+		var previous = path.points[pointIndex - 1];
+		var current = path.points[pointIndex];
+		if (!previous || !current) {
+			state.appliedPointCount = pointIndex + 1;
+			continue;
+		}
+		var slice = {
+			type: "path",
+			points: [previous, current],
+			size: path.size,
+			captype: path.captype,
+			layer: path.layer,
+			erase: true,
+			clip: path.clip
+		};
+		this.drawPath(slice, state.layerState.public.context, state.layerState.public);
+		this.applyEraserPreviewSliceToBackground(state, slice, pointIndex + 1);
+		state.appliedPointCount = pointIndex + 1;
+	}
+};
+
+Paint.prototype.reapplyActiveEraserPreviews = function reapplyActiveEraserPreviews () {
+	for (var k = 0; k < this.eraserPreviews.length; k++) {
+		var state = this.eraserPreviews[k];
+		if (!this.isEraserPreviewActive(state)) continue;
+		this.resetEraserPreviewState(state);
+		if (state.path.points && state.path.points.length) this.applyEraserPreviewFull(state);
+	}
+};
+
+Paint.prototype.restartEraserPreview = function restartEraserPreview (path) {
+	var state = this.getEraserPreviewState(path);
+	if (state) this.resetEraserPreviewState(state);
+	this.redrawPublicDrawings();
+};
+
+Paint.prototype.discardEraserPreviewAndRebuild = function discardEraserPreviewAndRebuild (path) {
+	var state = this.getEraserPreviewState(path);
+	if (!state) return false;
+	var applied = state.appliedPointCount > 0;
+	this.discardEraserPreview(path);
+	if (applied) this.redrawPublicDrawings();
+	return true;
+};
+
+Paint.prototype.commitEraserPreview = function commitEraserPreview (path, layerState) {
+	var state = this.getEraserPreviewState(path);
+	if (!state) {
+		this.applyEraserPath(path, layerState);
+		return;
+	}
+
+	this.updateEraserPreview(path);
+
+	var pending = [];
+	for (var key in state.pendingBackgroundChunks) {
+		if (state.pendingBackgroundChunks[key]) pending.push(key);
+	}
+	this.discardEraserPreview(path);
+
+	if (pending.length) {
+		var background = layerState.background;
+		var applyCommittedChunk = function (chunkX, chunkY) {
+			if (this.layerStates[layerState.id] !== layerState) return;
+			if (this.applyEraserToBackgroundChunk(layerState, path, chunkX, chunkY)) background.redrawOnce();
+		}.bind(this);
+		for (var k = 0; k < pending.length; k++) {
+			var parts = pending[k].split(":");
+			var chunkX = parseInt(parts[0], 10);
+			var chunkY = parseInt(parts[1], 10);
+			background.requestChunk(chunkX, chunkY, applyCommittedChunk.bind(null, chunkX, chunkY));
+		}
+	}
+};
+
 Paint.prototype.isBackgroundFill = function isBackgroundFill (drawing) {
 	return !!drawing && drawing.type === "fill" && !!drawing.behind;
 };
@@ -1622,6 +1942,7 @@ Paint.prototype.applyMoveCutToBackgroundChunk = function applyMoveCutToBackgroun
 
 	this.captureBaseSnapshot(state, chunkX, chunkY);
 	chunk.save();
+	if (drawing.clip) this.applyWorldClip(chunk, drawing.clip);
 	chunk.globalCompositeOperation = "destination-out";
 	chunk.fillStyle = "#000000";
 	chunk.fillRect(drawing.cutX, drawing.cutY, drawing.cutWidth, drawing.cutHeight);
@@ -1700,6 +2021,7 @@ Paint.prototype.applyFillBehindToBackgroundLayer = function applyFillBehindToBac
 
 		paint.captureBaseSnapshot(state, cx, cy);
 		chunk.save();
+		if (drawing.clip) paint.applyWorldClip(chunk, drawing.clip);
 		chunk.globalCompositeOperation = "destination-over";
 		chunk.fillStyle = colorString;
 		for (var i = 0; i < bucket.rects.length; i++) {
@@ -1885,7 +2207,7 @@ Paint.prototype.buildFillRects = function buildFillRects (runsByRow, maxRects) {
 	};
 };
 
-Paint.prototype.computeLimitedFill = function computeLimitedFill (layerState, startX, startY) {
+Paint.prototype.computeLimitedFill = function computeLimitedFill (layerState, startX, startY, clip) {
 	var maxPixels = this.FILL_MAX_PIXELS;
 	var maxRects = this.FILL_MAX_RECTS;
 	var getPixel = this.createLayerFillReader(layerState);
@@ -1895,8 +2217,17 @@ Paint.prototype.computeLimitedFill = function computeLimitedFill (layerState, st
 	if (side * side < maxPixels) side++;
 	var minX = startX - Math.floor(side / 2);
 	var minY = startY - Math.floor(side / 2);
-	var width = side;
-	var height = side;
+	var maxX = minX + side - 1;
+	var maxY = minY + side - 1;
+	if (clip) {
+		minX = Math.max(minX, clip.x);
+		minY = Math.max(minY, clip.y);
+		maxX = Math.min(maxX, clip.x + clip.width - 1);
+		maxY = Math.min(maxY, clip.y + clip.height - 1);
+	}
+	var width = maxX - minX + 1;
+	var height = maxY - minY + 1;
+	if (width <= 0 || height <= 0) return { error: "The fill point is outside the selection." };
 
 	var visited = new Uint8Array(width * height);
 	var queue = new Int32Array(maxPixels);
@@ -1953,8 +2284,16 @@ Paint.prototype.computeLimitedFill = function computeLimitedFill (layerState, st
 	return built;
 };
 
-Paint.prototype.computeFill = function computeFill (layerState, startX, startY) {
+Paint.prototype.computeFill = function computeFill (layerState, startX, startY, clip) {
 	if (!layerState) return { error: "Fill is not available." };
+	clip = this.normalizeClipRect(clip);
+	var clipMinX = clip ? clip.x : -Infinity;
+	var clipMinY = clip ? clip.y : -Infinity;
+	var clipMaxX = clip ? clip.x + clip.width - 1 : Infinity;
+	var clipMaxY = clip ? clip.y + clip.height - 1 : Infinity;
+	if (clip && (startX < clipMinX || startX > clipMaxX || startY < clipMinY || startY > clipMaxY)) {
+		return { error: "The fill point is outside the selection." };
+	}
 
 	var paint = this;
 	var maxPixels = this.FILL_MAX_PIXELS;
@@ -1967,7 +2306,7 @@ Paint.prototype.computeFill = function computeFill (layerState, startX, startY) 
 	var pixelCount = 0;
 
 	function limitedFill() {
-		var result = paint.computeLimitedFill(layerState, startX, startY);
+		var result = paint.computeLimitedFill(layerState, startX, startY, clip);
 		if (!result.error) {
 			result.truncated = true;
 			result.behind = targetAlpha === 0;
@@ -2014,6 +2353,9 @@ Paint.prototype.computeFill = function computeFill (layerState, startX, startY) 
 	var stack = [[startX, startY]];
 
 	function scanNeighbor(ny, x1, x2) {
+		if (ny < clipMinY || ny > clipMaxY) return;
+		x1 = Math.max(x1, clipMinX);
+		x2 = Math.min(x2, clipMaxX);
 		var x = x1;
 		while (x <= x2) {
 			if (getPixel(x, ny) !== targetColor) {
@@ -2038,12 +2380,14 @@ Paint.prototype.computeFill = function computeFill (layerState, startX, startY) 
 		while (true) {
 			if (x2 - x1 + 1 > maxPixels) return limitedFill();
 			var nx = x1 - 1;
+			if (nx < clipMinX) break;
 			if (getPixel(nx, sy) === targetColor && !isVisited(sy, nx)) x1 = nx;
 			else break;
 		}
 		while (true) {
 			if (x2 - x1 + 1 > maxPixels) return limitedFill();
 			var nx = x2 + 1;
+			if (nx > clipMaxX) break;
 			if (getPixel(nx, sy) === targetColor && !isVisited(sy, nx)) x2 = nx;
 			else break;
 		}
@@ -2068,6 +2412,7 @@ Paint.prototype.computeFill = function computeFill (layerState, startX, startY) 
 
 		function addFringe(x, y) {
 			if (fringeLeaked) return;
+			if (x < clipMinX || x > clipMaxX || y < clipMinY || y > clipMaxY) return;
 			var pixel = getPixel(x, y);
 			var alpha = pixel & 255;
 			if (alpha === 0) {
@@ -2191,6 +2536,7 @@ Paint.prototype.redrawPublicDrawings = function redrawPublicDrawings () {
 		var state = this.layerStates[this.layerOrder[layerIndex]];
 		if (state) this.reapplyBackgroundDrawings(state);
 	}
+	this.reapplyActiveEraserPreviews();
 	this.redrawFrames();
 };
 
@@ -2217,7 +2563,1024 @@ Paint.prototype.renderLayerRectToCanvas = function renderLayerRectToCanvas (stat
 
 	drawTiledCanvas(state.background);
 	drawTiledCanvas(state.public);
+	drawTiledCanvas(state.local);
 	return canvas;
+};
+
+Paint.prototype.cloneSelectionRect = function cloneSelectionRect (rect) {
+	if (!rect) return null;
+	return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+};
+
+Paint.prototype.normalizeSelectionRect = function normalizeSelectionRect (rect) {
+	if (!rect) return null;
+	return {
+		x: Math.round(rect.x),
+		y: Math.round(rect.y),
+		width: Math.round(rect.width),
+		height: Math.round(rect.height)
+	};
+};
+
+Paint.prototype.validateSelectionRectSize = function validateSelectionRectSize (rect) {
+	if (!rect || !isFinite(rect.x) || !isFinite(rect.y) || !isFinite(rect.width) || !isFinite(rect.height)) return "invalid";
+	if (rect.width <= 0 || rect.height <= 0) return "invalid";
+	if (Math.abs(rect.x) > 1000000000 || Math.abs(rect.y) > 1000000000) return "invalid";
+	if (rect.width > this.MOVE_MAX_PIXELS || rect.height > this.MOVE_MAX_PIXELS || rect.width * rect.height > this.MOVE_MAX_PIXELS) return "too_large";
+	return null;
+};
+
+Paint.prototype.selectionRectHasPixels = function selectionRectHasPixels (state, rect) {
+	if (!state || !rect) return false;
+	var canvas = this.renderLayerRectToCanvas(state, rect.x, rect.y, rect.width, rect.height);
+	var data = canvas.getContext("2d").getImageData(0, 0, rect.width, rect.height).data;
+	for (var k = 3; k < data.length; k += 4) {
+		if (data[k] !== 0) return true;
+	}
+	return false;
+};
+
+Paint.prototype.captureSelectionPatch = function captureSelectionPatch (state, rect) {
+	var sizeError = this.validateSelectionRectSize(rect);
+	if (sizeError === "too_large") {
+		return { error: "too_large", message: "This selection is too large to move or copy (maximum 500,000 pixels)." };
+	}
+	if (sizeError) return { error: "invalid", message: "The selected area is invalid." };
+
+	var patchCanvas = this.renderLayerRectToCanvas(state, rect.x, rect.y, rect.width, rect.height);
+	var patchData = patchCanvas.getContext("2d").getImageData(0, 0, rect.width, rect.height).data;
+	var hasPixels = false;
+	for (var k = 3; k < patchData.length; k += 4) {
+		if (patchData[k] !== 0) {
+			hasPixels = true;
+			break;
+		}
+	}
+	if (!hasPixels) return { error: "empty", message: "The selected area is empty." };
+
+	var dataUrl;
+	try {
+		dataUrl = patchCanvas.toDataURL("image/png");
+	} catch (e) {
+		console.error("Could not capture move selection", e);
+		return { error: "capture", message: "Could not capture the selected area." };
+	}
+	if (dataUrl.length > this.MOVE_MAX_IMAGE_CHARS) {
+		return { error: "complex", message: "This selection is too complex to move or copy." };
+	}
+
+	this.registerPatchCanvas(dataUrl, patchCanvas);
+	return { error: null, patchCanvas: patchCanvas, dataUrl: dataUrl };
+};
+
+Paint.prototype.dispatchSelectionChange = function dispatchSelectionChange () {
+	this.dispatchEvent({ type: "selectionchange", state: this.getSelectionState() });
+};
+
+Paint.prototype.getSelectionState = function getSelectionState () {
+	var rect = null;
+	if (this.selectionTransform) rect = this.selectionTransform.preview;
+	else if (this.selectionCreate && this.selectionCreate.previewRect) rect = this.selectionCreate.previewRect;
+	else if (this.selection) rect = this.selection;
+	if (!rect) {
+		return {
+			active: false,
+			ready: false,
+			creating: !!this.selectionCreate,
+			transforming: !!this.selectionTransform,
+			interacting: false,
+			placing: !!this.movePlacement || !!this.imagePlacement,
+			hidden: false
+		};
+	}
+
+	var layerId = this.selection ? this.selection.layerId : this.activeLayerId;
+	var hidden = !this.isLayerVisible(layerId);
+	var creating = !!this.selectionCreate;
+	var interacting = !!(this.selectionCreate && (this.selectionCreate.pointerDown || this.selectionCreate.moved));
+	if (this.selectionTransform) interacting = true;
+	return {
+		active: true,
+		ready: !creating && !this.selectionTransform && !!this.selection && this.selection.layerId === this.activeLayerId,
+		creating: creating,
+		transforming: !!this.selectionTransform,
+		interacting: interacting,
+		placing: !!this.movePlacement || !!this.imagePlacement,
+		hidden: hidden,
+		layerId: layerId,
+		x: Math.round(rect.x),
+		y: Math.round(rect.y),
+		width: Math.round(rect.width),
+		height: Math.round(rect.height),
+		from: [Math.round(rect.x), Math.round(rect.y)],
+		to: [Math.round(rect.x + rect.width), Math.round(rect.y + rect.height)]
+	};
+};
+
+Paint.prototype.getSelectionClip = function getSelectionClip () {
+	if (!this.selection) return null;
+	if (this.selection.layerId !== this.activeLayerId) return null;
+	if (!this.layerStates[this.selection.layerId]) return null;
+	var rect = this.normalizeSelectionRect(this.selection);
+	if (rect.width <= 0 || rect.height <= 0) return null;
+	return { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+};
+
+Paint.prototype.normalizeClipRect = function normalizeClipRect (clip) {
+	if (!clip || typeof clip !== "object") return null;
+	if (typeof clip.x !== "number" || typeof clip.y !== "number" ||
+	    typeof clip.width !== "number" || typeof clip.height !== "number") return null;
+	if (!isFinite(clip.x) || !isFinite(clip.y) || !isFinite(clip.width) || !isFinite(clip.height)) return null;
+	if (clip.width <= 0 || clip.height <= 0) return null;
+	return { x: clip.x, y: clip.y, width: clip.width, height: clip.height };
+};
+
+Paint.prototype.applyWorldClip = function applyWorldClip (context, clip) {
+	clip = this.normalizeClipRect(clip);
+	if (!clip || !context) return false;
+	context.beginPath();
+	context.rect(clip.x, clip.y, clip.width, clip.height);
+	context.clip();
+	return true;
+};
+
+Paint.prototype.applyScreenClip = function applyScreenClip (context, clip) {
+	clip = this.normalizeClipRect(clip);
+	if (!clip || !context) return false;
+	var view = this.public;
+	context.beginPath();
+	context.rect(
+		(clip.x - view.leftTopX) * view.zoom,
+		(clip.y - view.leftTopY) * view.zoom,
+		clip.width * view.zoom,
+		clip.height * view.zoom
+	);
+	context.clip();
+	return true;
+};
+
+Paint.prototype.getSelectionScreenRect = function getSelectionScreenRect (rect) {
+	var layerState = this.getActiveLayerState();
+	if (!layerState || !rect) return null;
+	var view = layerState.public;
+	return {
+		left: (rect.x - view.leftTopX) * view.zoom,
+		top: (rect.y - view.leftTopY) * view.zoom,
+		width: rect.width * view.zoom,
+		height: rect.height * view.zoom
+	};
+};
+
+Paint.prototype.getSelectionHandlePoints = function getSelectionHandlePoints (screenRect) {
+	var left = screenRect.left, top = screenRect.top;
+	var right = left + screenRect.width, bottom = top + screenRect.height;
+	var cx = left + screenRect.width / 2, cy = top + screenRect.height / 2;
+	return {
+		nw: [left, top],
+		n: [cx, top],
+		ne: [right, top],
+		e: [right, cy],
+		se: [right, bottom],
+		s: [cx, bottom],
+		sw: [left, bottom],
+		w: [left, cy]
+	};
+};
+
+Paint.prototype.getSelectionHandleAtPoint = function getSelectionHandleAtPoint (screenPoint, screenRect, touch) {
+	if (!screenPoint || !screenRect) return null;
+	var handles = this.getSelectionHandlePoints(screenRect);
+	var names = ["nw", "ne", "se", "sw", "n", "e", "s", "w"];
+	var threshold = touch ? 18 : 10;
+	var best = null, bestDistance = threshold * threshold;
+	for (var k = 0; k < names.length; k++) {
+		var point = handles[names[k]];
+		var dx = screenPoint[0] - point[0];
+		var dy = screenPoint[1] - point[1];
+		var distance = dx * dx + dy * dy;
+		if (distance <= bestDistance) {
+			bestDistance = distance;
+			best = names[k];
+		}
+	}
+	return best;
+};
+
+Paint.prototype.getSelectionHandleCursor = function getSelectionHandleCursor (handle) {
+	if (handle === "nw" || handle === "se") return "nwse-resize";
+	if (handle === "ne" || handle === "sw") return "nesw-resize";
+	if (handle === "n" || handle === "s") return "ns-resize";
+	if (handle === "e" || handle === "w") return "ew-resize";
+	return "cell";
+};
+
+Paint.prototype.getSelectionEventPoint = function getSelectionEventPoint (event) {
+	if (!event || typeof event !== "object") return null;
+	var clientX = typeof event.clientX === "number" ? event.clientX : (event.changedTouches && event.changedTouches[0] ? event.changedTouches[0].clientX : null);
+	var clientY = typeof event.clientY === "number" ? event.clientY : (event.changedTouches && event.changedTouches[0] ? event.changedTouches[0].clientY : null);
+	if (clientX === null || clientY === null || typeof clientX !== "number" || typeof clientY !== "number") return null;
+
+	var canvas = this.effectsCanvas;
+	var bounds = canvas.getBoundingClientRect();
+	var point = [clientX - bounds.left, clientY - bounds.top];
+
+	if (this.rotation !== 0 || this.scale[0] !== 1 || this.scale[1] !== 1) {
+		var width = canvas.offsetWidth || canvas.width;
+		var height = canvas.offsetHeight || canvas.height;
+		point[0] -= width / 2;
+		point[1] -= height / 2;
+		point[0] *= this.scale[0];
+		point[1] *= this.scale[1];
+		var oldX = point[0];
+		var cos = Math.cos(-this.rotation * Math.PI / 180);
+		var sin = Math.sin(-this.rotation * Math.PI / 180);
+		point[0] = point[0] * cos - point[1] * sin;
+		point[1] = oldX * sin + point[1] * cos;
+		point[0] += width / 2;
+		point[1] += height / 2;
+	}
+
+	var layerState = this.getActiveLayerState();
+	if (!layerState) return null;
+	var view = layerState.local;
+	return {
+		screen: point,
+		world: [
+			view.leftTopX + point[0] / view.zoom,
+			view.leftTopY + point[1] / view.zoom
+		],
+		zoom: view.zoom
+	};
+};
+
+Paint.prototype.getSelectionRectFromPoints = function getSelectionRectFromPoints (start, end, square) {
+	var x1 = Math.round(start[0]), y1 = Math.round(start[1]);
+	var x2 = Math.round(end[0]), y2 = Math.round(end[1]);
+	if (square) {
+		var dx = x2 - x1, dy = y2 - y1;
+		var size = Math.max(Math.abs(dx), Math.abs(dy));
+		x2 = x1 + (dx < 0 ? -size : size);
+		y2 = y1 + (dy < 0 ? -size : size);
+	}
+	return {
+		x: Math.min(x1, x2),
+		y: Math.min(y1, y2),
+		width: Math.abs(x2 - x1),
+		height: Math.abs(y2 - y1)
+	};
+};
+
+Paint.prototype.drawSelectionOverlay = function drawSelectionOverlay (context, rect, options) {
+	options = options || {};
+	var layerState = this.getActiveLayerState();
+	if (!layerState || !rect) return;
+	var screenRect = this.getSelectionScreenRect(rect);
+	if (!screenRect) return;
+	var hidden = !!options.hidden;
+	var accent = hidden ? "#b42318" : "#456789";
+	var accentDark = hidden ? "#7a1a12" : "#233445";
+
+	context.save();
+	if (typeof context.setLineDash === "function") context.setLineDash([5, 4]);
+	context.lineWidth = 4;
+	context.strokeStyle = "rgba(255, 255, 255, 0.9)";
+	context.strokeRect(screenRect.left + 0.5, screenRect.top + 0.5, screenRect.width, screenRect.height);
+	context.lineWidth = 2;
+	context.strokeStyle = accent;
+	context.strokeRect(screenRect.left + 0.5, screenRect.top + 0.5, screenRect.width, screenRect.height);
+
+	if (typeof context.setLineDash === "function") context.setLineDash([]);
+	if (options.handles !== false && !options.creating) {
+		var handles = this.getSelectionHandlePoints(screenRect);
+		var size = 8;
+		for (var name in handles) {
+			if (!handles.hasOwnProperty(name)) continue;
+			var point = handles[name];
+			context.fillStyle = hidden ? "#fbe9e7" : "#ffffff";
+			context.strokeStyle = accentDark;
+			context.lineWidth = 1.5;
+			context.fillRect(point[0] - size / 2, point[1] - size / 2, size, size);
+			context.strokeRect(point[0] - size / 2 + 0.5, point[1] - size / 2 + 0.5, size - 1, size - 1);
+		}
+	}
+
+	var badgeText = Math.round(rect.width) + " x " + Math.round(rect.height) +
+		" @ " + Math.round(rect.x) + ", " + Math.round(rect.y);
+	if (hidden) badgeText += " - Hidden layer";
+	context.font = "600 12px 'Noto Sans', sans-serif";
+	var textWidth = context.measureText(badgeText).width;
+	var padX = 6, padY = 4, badgeHeight = 20;
+	var badgeWidth = Math.ceil(textWidth) + padX * 2;
+	var canvasWidth = this.effectsCanvas.width;
+	var canvasHeight = this.effectsCanvas.height;
+	var badgeX = screenRect.left;
+	var badgeY = screenRect.top - badgeHeight - 5;
+	if (badgeY < 3) badgeY = screenRect.top + 5;
+	if (badgeY + badgeHeight > canvasHeight - 3) badgeY = Math.max(3, canvasHeight - badgeHeight - 3);
+	if (badgeX + badgeWidth > canvasWidth - 3) badgeX = canvasWidth - badgeWidth - 3;
+	if (badgeX < 3) badgeX = 3;
+	context.fillStyle = hidden ? "rgba(122, 26, 18, 0.92)" : "rgba(27, 39, 51, 0.9)";
+	context.fillRect(badgeX, badgeY, badgeWidth, badgeHeight);
+	context.fillStyle = "#ffffff";
+	context.textBaseline = "middle";
+	context.fillText(badgeText, badgeX + padX, badgeY + badgeHeight / 2 + 0.5);
+	context.restore();
+};
+
+Paint.prototype.renderSelectionScene = function renderSelectionScene () {
+	if (this.current_tool !== "select") return;
+	if (this.imagePlacement || this.movePlacement) return;
+	var context = this.effectsCanvasCtx;
+	if (!context) return;
+	context.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
+	var layerState = this.getActiveLayerState();
+	if (!layerState) return;
+
+	if (this.selectionTransform) {
+		var transform = this.selectionTransform;
+		var sourceScreen = this.getSelectionScreenRect(transform.source);
+		var previewScreen = this.getSelectionScreenRect(transform.preview);
+		if (transform.mode === "move" && sourceScreen) {
+			context.save();
+			if (typeof context.setLineDash === "function") context.setLineDash([5, 4]);
+			context.lineWidth = 2;
+			context.strokeStyle = "rgba(69, 103, 137, 0.9)";
+			context.strokeRect(sourceScreen.left + 0.5, sourceScreen.top + 0.5, sourceScreen.width, sourceScreen.height);
+			context.restore();
+		}
+		if (previewScreen) {
+			context.save();
+			context.globalAlpha = 0.78;
+			context.imageSmoothingEnabled = false;
+			context.drawImage(transform.patchCanvas, previewScreen.left, previewScreen.top, previewScreen.width, previewScreen.height);
+			context.restore();
+		}
+		this.drawSelectionOverlay(context, transform.preview, {
+			hidden: !this.isLayerVisible(transform.layerId)
+		});
+		return;
+	}
+
+	if (this.selectionCreate) {
+		if (this.selectionCreate.previewRect) {
+			this.drawSelectionOverlay(context, this.selectionCreate.previewRect, {
+				creating: true,
+				handles: false,
+				hidden: !this.isActiveLayerVisible()
+			});
+		}
+		return;
+	}
+
+	if (this.selection) {
+		this.drawSelectionOverlay(context, this.selection, {
+			hidden: !this.isLayerVisible(this.selection.layerId)
+		});
+	}
+};
+
+Paint.prototype.refreshSelectionOverlay = function refreshSelectionOverlay () {
+	if (this.current_tool !== "select") return;
+	if (this.imagePlacement) {
+		this.drawImagePlacementPreview();
+	} else if (this.movePlacement) {
+		this.drawMovePlacementPreview();
+	} else {
+		this.renderSelectionScene();
+	}
+};
+
+Paint.prototype.startSelectionWindowTracking = function startSelectionWindowTracking () {
+	if (this.selectionWindowHandlers) return;
+	var paint = this;
+	var onMove = function (event) {
+		if (event === paint._lastSelectionEventHandled) return;
+		if (!paint.selectionCreate && !paint.selectionTransform) return;
+		if (event.type === "touchmove" && event.cancelable) event.preventDefault();
+		paint.handleSelectToolEvent(event);
+	};
+	var onUp = function (event) {
+		if (event === paint._lastSelectionEventHandled) return;
+		if (!paint.selectionCreate && !paint.selectionTransform) return;
+		paint.handleSelectToolEvent(event);
+	};
+	this.selectionWindowHandlers = { onMove: onMove, onUp: onUp };
+	window.addEventListener("mousemove", onMove);
+	window.addEventListener("touchmove", onMove, { passive: false });
+	window.addEventListener("mouseup", onUp);
+	window.addEventListener("touchend", onUp);
+	window.addEventListener("touchcancel", onUp);
+};
+
+Paint.prototype.stopSelectionWindowTracking = function stopSelectionWindowTracking () {
+	if (!this.selectionWindowHandlers) return;
+	window.removeEventListener("mousemove", this.selectionWindowHandlers.onMove);
+	window.removeEventListener("touchmove", this.selectionWindowHandlers.onMove);
+	window.removeEventListener("mouseup", this.selectionWindowHandlers.onUp);
+	window.removeEventListener("touchend", this.selectionWindowHandlers.onUp);
+	window.removeEventListener("touchcancel", this.selectionWindowHandlers.onUp);
+	this.selectionWindowHandlers = null;
+};
+
+Paint.prototype.cancelSelectionCreate = function cancelSelectionCreate () {
+	this.selectionCreate = null;
+	this.stopSelectionWindowTracking();
+	if (this.current_tool === "select") {
+		this.effectsCanvas.style.cursor = "cell";
+		this.renderSelectionScene();
+		this.dispatchSelectionChange();
+	}
+};
+
+Paint.prototype.cancelSelectionTransform = function cancelSelectionTransform () {
+	this.selectionTransform = null;
+	this.stopSelectionWindowTracking();
+	if (this.current_tool === "select") {
+		this.effectsCanvas.style.cursor = "cell";
+		this.renderSelectionScene();
+		this.dispatchSelectionChange();
+	}
+};
+
+Paint.prototype.clearSelection = function clearSelection () {
+	if (this.movePlacement) this.cancelMovePlacement();
+	if (this.imagePlacement) this.cancelImagePlacement();
+	this.selectionCreate = null;
+	this.selectionTransform = null;
+	this.selection = null;
+	this.stopSelectionWindowTracking();
+	if (this.current_tool === "select") {
+		this.effectsCanvas.style.cursor = "cell";
+		this.renderSelectionScene();
+		this.dispatchSelectionChange();
+	} else {
+		this.dispatchSelectionChange();
+	}
+};
+
+Paint.prototype.handleSelectionCancel = function handleSelectionCancel () {
+	if (this.selectionTransform) {
+		this.cancelSelectionTransform();
+		return true;
+	}
+	if (this.selectionCreate) {
+		this.cancelSelectionCreate();
+		return true;
+	}
+	if (this.selection) {
+		this.clearSelection();
+		return true;
+	}
+	return false;
+};
+
+Paint.prototype.startSelectionMoveDrag = function startSelectionMoveDrag (event, point) {
+	var layerState = this.getActiveLayerState();
+	var selection = this.selection;
+	if (!layerState || !selection || selection.layerId !== this.activeLayerId) return false;
+	if (!this.isActiveLayerVisible()) {
+		this.dispatchEvent({ type: "moveerror", message: "This layer is hidden. Show it or choose another layer to move from." });
+		return false;
+	}
+	var captured = this.captureSelectionPatch(layerState, selection);
+	if (captured.error) {
+		this.dispatchEvent({ type: "moveerror", message: captured.message });
+		return false;
+	}
+	var mode = event && event.altKey ? "copy" : "move";
+	var source = this.cloneSelectionRect(selection);
+	this.selectionTransform = {
+		type: "move",
+		mode: mode,
+		layerId: this.activeLayerId,
+		state: layerState,
+		source: source,
+		preview: this.cloneSelectionRect(source),
+		originalSelection: this.cloneSelectionRect(source),
+		patchCanvas: captured.patchCanvas,
+		dataUrl: captured.dataUrl,
+		pointerDown: true,
+		pointerMoved: false,
+		startWorld: [point.world[0], point.world[1]],
+		startScreen: [point.screen[0], point.screen[1]],
+		handle: null
+	};
+	this.startSelectionWindowTracking();
+	this.effectsCanvas.style.cursor = mode === "copy" ? "copy" : "move";
+	this.renderSelectionScene();
+	this.dispatchSelectionChange();
+	return true;
+};
+
+Paint.prototype.startSelectionResize = function startSelectionResize (event, point, handle) {
+	var layerState = this.getActiveLayerState();
+	var selection = this.selection;
+	if (!layerState || !selection || selection.layerId !== this.activeLayerId) return false;
+	if (!this.isActiveLayerVisible()) {
+		this.dispatchEvent({ type: "moveerror", message: "This layer is hidden. Show it or choose another layer to move from." });
+		return false;
+	}
+	var captured = this.captureSelectionPatch(layerState, selection);
+	if (captured.error) {
+		this.dispatchEvent({ type: "moveerror", message: captured.message });
+		return false;
+	}
+	var mode = event && event.altKey ? "copy" : "move";
+	var source = this.cloneSelectionRect(selection);
+	this.selectionTransform = {
+		type: "resize",
+		mode: mode,
+		layerId: this.activeLayerId,
+		state: layerState,
+		source: source,
+		preview: this.cloneSelectionRect(source),
+		originalSelection: this.cloneSelectionRect(source),
+		patchCanvas: captured.patchCanvas,
+		dataUrl: captured.dataUrl,
+		pointerDown: true,
+		pointerMoved: false,
+		startWorld: [point.world[0], point.world[1]],
+		startScreen: [point.screen[0], point.screen[1]],
+		handle: handle
+	};
+	this.startSelectionWindowTracking();
+	this.effectsCanvas.style.cursor = this.getSelectionHandleCursor(handle);
+	this.renderSelectionScene();
+	this.dispatchSelectionChange();
+	return true;
+};
+
+Paint.prototype.updateSelectionTransformPreview = function updateSelectionTransformPreview (event) {
+	var transform = this.selectionTransform;
+	if (!transform) return;
+	var point = this.getSelectionEventPoint(event);
+	if (!point) return;
+
+	if (!transform.pointerMoved && transform.startScreen) {
+		var screenDx = point.screen[0] - transform.startScreen[0];
+		var screenDy = point.screen[1] - transform.startScreen[1];
+		if (screenDx * screenDx + screenDy * screenDy > 9) transform.pointerMoved = true;
+	}
+
+	var dx = Math.round(point.world[0] - transform.startWorld[0]);
+	var dy = Math.round(point.world[1] - transform.startWorld[1]);
+
+	if (transform.type === "move") {
+		transform.preview = {
+			x: transform.source.x + dx,
+			y: transform.source.y + dy,
+			width: transform.source.width,
+			height: transform.source.height
+		};
+	} else {
+		var source = transform.originalSelection;
+		var left = source.x, top = source.y;
+		var right = source.x + source.width, bottom = source.y + source.height;
+		var handle = transform.handle;
+		if (handle.indexOf("w") !== -1) left = source.x + dx;
+		if (handle.indexOf("e") !== -1) right = source.x + source.width + dx;
+		if (handle.indexOf("n") !== -1) top = source.y + dy;
+		if (handle.indexOf("s") !== -1) bottom = source.y + source.height + dy;
+
+		if (right <= left) {
+			if (handle.indexOf("w") !== -1) left = right - 1;
+			else right = left + 1;
+		}
+		if (bottom <= top) {
+			if (handle.indexOf("n") !== -1) top = bottom - 1;
+			else bottom = top + 1;
+		}
+		var width = right - left, height = bottom - top;
+		var bothAxes = handle.length === 2;
+		var shift = !!(event && event.shiftKey) || !!this.keyMap[16];
+
+		if (shift && bothAxes) {
+			var anchorX = handle.indexOf("e") !== -1 ? source.x : source.x + source.width;
+			var anchorY = handle.indexOf("s") !== -1 ? source.y : source.y + source.height;
+			var rawW = Math.abs((handle.indexOf("e") !== -1 ? right : left) - anchorX);
+			var rawH = Math.abs((handle.indexOf("s") !== -1 ? bottom : top) - anchorY);
+			rawW = Math.max(1, rawW);
+			rawH = Math.max(1, rawH);
+			var ratioW = rawW / source.width;
+			var ratioH = rawH / source.height;
+			var scale = Math.abs(ratioW - 1) >= Math.abs(ratioH - 1) ? ratioW : ratioH;
+			if (!isFinite(scale) || scale <= 0) scale = 0.01;
+			var maxScale = Math.sqrt(this.MOVE_MAX_PIXELS / (source.width * source.height));
+			if (scale > maxScale) scale = maxScale;
+			width = Math.max(1, Math.round(source.width * scale));
+			height = Math.max(1, Math.round(source.height * scale));
+			while (width * height > this.MOVE_MAX_PIXELS) {
+				if (width >= height) width--;
+				else height--;
+			}
+			if (handle.indexOf("e") !== -1) {
+				left = anchorX;
+				right = left + width;
+			} else {
+				right = anchorX;
+				left = right - width;
+			}
+			if (handle.indexOf("s") !== -1) {
+				top = anchorY;
+				bottom = top + height;
+			} else {
+				bottom = anchorY;
+				top = bottom - height;
+			}
+		} else if (width * height > this.MOVE_MAX_PIXELS) {
+			if (bothAxes) {
+				var areaScale = Math.sqrt(this.MOVE_MAX_PIXELS / (width * height));
+				var maxW = Math.max(1, Math.floor(width * areaScale));
+				var maxH = Math.max(1, Math.floor(height * areaScale));
+				while (maxW * maxH > this.MOVE_MAX_PIXELS) {
+					if (maxW >= maxH) maxW--;
+					else maxH--;
+				}
+				var fixedX = handle.indexOf("e") !== -1 ? left : right;
+				var fixedY = handle.indexOf("s") !== -1 ? top : bottom;
+				if (handle.indexOf("e") !== -1) {
+					left = fixedX;
+					right = left + maxW;
+				} else {
+					right = fixedX;
+					left = right - maxW;
+				}
+				if (handle.indexOf("s") !== -1) {
+					top = fixedY;
+					bottom = top + maxH;
+				} else {
+					bottom = fixedY;
+					top = bottom - maxH;
+				}
+			} else if (handle === "e" || handle === "w") {
+				width = Math.max(1, Math.floor(this.MOVE_MAX_PIXELS / height));
+				if (handle === "e") right = left + width;
+				else left = right - width;
+			} else {
+				height = Math.max(1, Math.floor(this.MOVE_MAX_PIXELS / width));
+				if (handle === "s") bottom = top + height;
+				else top = bottom - height;
+			}
+		}
+		transform.preview = { x: left, y: top, width: right - left, height: bottom - top };
+	}
+
+	this.effectsCanvas.style.cursor = transform.type === "move"
+		? (transform.mode === "copy" ? "copy" : "move")
+		: this.getSelectionHandleCursor(transform.handle);
+	this.renderSelectionScene();
+};
+
+Paint.prototype.finishSelectionTransform = function finishSelectionTransform () {
+	var transform = this.selectionTransform;
+	if (!transform) return;
+	this.stopSelectionWindowTracking();
+	var rect = this.normalizeSelectionRect(transform.preview);
+	var source = transform.source;
+	var changed = rect.x !== source.x || rect.y !== source.y || rect.width !== source.width || rect.height !== source.height;
+	transform.pointerDown = false;
+	if (!transform.pointerMoved || !changed || rect.width <= 0 || rect.height <= 0) {
+		this.selectionTransform = null;
+		this.effectsCanvas.style.cursor = "cell";
+		this.renderSelectionScene();
+		this.dispatchSelectionChange();
+		return;
+	}
+
+	var drawing = {
+		type: "move",
+		mode: transform.mode,
+		x: rect.x,
+		y: rect.y,
+		width: rect.width,
+		height: rect.height,
+		image: transform.dataUrl,
+		layer: transform.layerId,
+		size: 0
+	};
+	if (transform.mode === "move") {
+		drawing.cutX = source.x;
+		drawing.cutY = source.y;
+		drawing.cutWidth = source.width;
+		drawing.cutHeight = source.height;
+	}
+
+	this.selectionTransform = null;
+	this.selection = {
+		layerId: transform.layerId,
+		x: rect.x,
+		y: rect.y,
+		width: rect.width,
+		height: rect.height
+	};
+	this.effectsCanvas.style.cursor = "cell";
+	this.addUserDrawing(drawing);
+	this.renderSelectionScene();
+	this.dispatchSelectionChange();
+};
+
+Paint.prototype.finishSelectionCreate = function finishSelectionCreate (rect) {
+	this.selectionCreate = null;
+	this.selectionTransform = null;
+	this.stopSelectionWindowTracking();
+	if (rect && rect.width > 0 && rect.height > 0) {
+		this.selection = {
+			layerId: this.activeLayerId,
+			x: rect.x,
+			y: rect.y,
+			width: rect.width,
+			height: rect.height
+		};
+	} else {
+		this.selection = null;
+	}
+	this.effectsCanvas.style.cursor = "cell";
+	this.renderSelectionScene();
+	this.dispatchSelectionChange();
+};
+
+Paint.prototype.deleteSelection = function deleteSelection () {
+	var selection = this.selection;
+	if (!selection) return false;
+	if (this.selectionTransform || this.selectionCreate || this.movePlacement || this.imagePlacement) return false;
+	var layerState = this.layerStates[selection.layerId];
+	if (!layerState || selection.layerId !== this.activeLayerId) {
+		this.clearSelection();
+		return false;
+	}
+	if (!this.isActiveLayerVisible()) {
+		this.dispatchEvent({ type: "moveerror", message: "This layer is hidden. Show it or choose another layer to move from." });
+		return false;
+	}
+	var sizeError = this.validateSelectionRectSize(selection);
+	if (sizeError === "too_large") {
+		this.dispatchEvent({ type: "moveerror", message: "This selection is too large to delete (maximum 500,000 pixels)." });
+		return false;
+	}
+	if (sizeError) return false;
+	if (!this.selectionRectHasPixels(layerState, selection)) {
+		this.dispatchEvent({ type: "moveerror", message: "The selected area is empty." });
+		return false;
+	}
+
+	var tinyCanvas = document.createElement("canvas");
+	tinyCanvas.width = 1;
+	tinyCanvas.height = 1;
+	var transparentImage = tinyCanvas.toDataURL("image/png");
+	var rect = this.normalizeSelectionRect(selection);
+	var drawing = {
+		type: "move",
+		mode: "move",
+		x: rect.x,
+		y: rect.y,
+		width: rect.width,
+		height: rect.height,
+		image: transparentImage,
+		layer: selection.layerId,
+		size: 0,
+		cutX: rect.x,
+		cutY: rect.y,
+		cutWidth: rect.width,
+		cutHeight: rect.height
+	};
+	this.addUserDrawing(drawing);
+	this.renderSelectionScene();
+	this.dispatchSelectionChange();
+	return true;
+};
+
+Paint.prototype.fillSelection = function fillSelection () {
+	var selection = this.selection;
+	if (!selection) return false;
+	if (this.selectionTransform || this.selectionCreate || this.movePlacement || this.imagePlacement) return false;
+	var layerState = this.layerStates[selection.layerId];
+	if (!layerState || selection.layerId !== this.activeLayerId) {
+		this.clearSelection();
+		return false;
+	}
+	if (!this.isActiveLayerVisible()) {
+		this.dispatchEvent({ type: "fillerror", message: "This layer is hidden. Show it or choose another layer to fill." });
+		return false;
+	}
+	var rect = this.normalizeSelectionRect(selection);
+	var area = rect.width * rect.height;
+	if (rect.width > this.FILL_MAX_PIXELS || rect.height > this.FILL_MAX_PIXELS || area > this.FILL_MAX_PIXELS) {
+		this.dispatchEvent({ type: "fillerror", message: "This selection is too large to fill (maximum 500,000 pixels)." });
+		return false;
+	}
+	if (area <= 0) return false;
+
+	var drawing = {
+		type: "fill",
+		color: this.getFillColor(),
+		rects: [[rect.x, rect.y, rect.width, rect.height]],
+		pixelCount: area,
+		behind: false,
+		x: rect.x,
+		y: rect.y,
+		x1: rect.x + rect.width - 1,
+		y1: rect.y + rect.height - 1,
+		size: 0,
+		layer: selection.layerId,
+		clip: this.getSelectionClip()
+	};
+	if (area >= this.FILL_WARNING_THRESHOLD) {
+		this.dispatchEvent({
+			type: "fillwarning",
+			drawing: drawing,
+			pixelCount: area,
+			inkUsage: area,
+			truncated: false,
+			limit: this.FILL_MAX_PIXELS,
+			confirm: this.applyFillDrawing.bind(this, drawing, layerState)
+		});
+	} else {
+		this.applyFillDrawing(drawing, layerState);
+	}
+	return true;
+};
+
+Paint.prototype.nudgeSelection = function nudgeSelection (dx, dy) {
+	var selection = this.selection;
+	if (!selection || this.current_tool !== "select") return false;
+	if (this.selectionTransform || this.selectionCreate || this.movePlacement || this.imagePlacement) return false;
+	var layerState = this.layerStates[selection.layerId];
+	if (!layerState || selection.layerId !== this.activeLayerId) {
+		this.clearSelection();
+		return false;
+	}
+	if (!this.isActiveLayerVisible()) {
+		this.dispatchEvent({ type: "moveerror", message: "This layer is hidden. Show it or choose another layer to move from." });
+		return false;
+	}
+	var captured = this.captureSelectionPatch(layerState, selection);
+	if (captured.error) {
+		this.dispatchEvent({ type: "moveerror", message: captured.message });
+		return false;
+	}
+	var source = this.normalizeSelectionRect(selection);
+	var dest = { x: source.x + dx, y: source.y + dy, width: source.width, height: source.height };
+	if (Math.abs(dest.x) > 1000000000 || Math.abs(dest.y) > 1000000000) return false;
+	var drawing = {
+		type: "move",
+		mode: "move",
+		x: dest.x,
+		y: dest.y,
+		width: dest.width,
+		height: dest.height,
+		image: captured.dataUrl,
+		layer: selection.layerId,
+		size: 0,
+		cutX: source.x,
+		cutY: source.y,
+		cutWidth: source.width,
+		cutHeight: source.height
+	};
+	this.addUserDrawing(drawing);
+	this.selection = {
+		layerId: selection.layerId,
+		x: dest.x,
+		y: dest.y,
+		width: dest.width,
+		height: dest.height
+	};
+	this.renderSelectionScene();
+	this.dispatchSelectionChange();
+	return true;
+};
+
+Paint.prototype.handleSelectToolEvent = function handleSelectToolEvent (event) {
+	if (!event || typeof event !== "object") return;
+	this._lastSelectionEventHandled = event;
+	var type = event.type;
+	if (!type || type === "mouseleave" || type === "contextmenu") return;
+	var isTouch = type.indexOf("touch") === 0;
+	var isStart = type === "mousedown" || type === "touchstart";
+	var isMove = type === "mousemove" || type === "touchmove";
+	var isEnd = type === "mouseup" || type === "touchend" || type === "touchcancel";
+
+	if (isStart && type === "mousedown" && event.button === 2) {
+		this.handleSelectionCancel();
+		return;
+	}
+	if (isStart && type === "mousedown" && event.button !== 0) return;
+	if (isEnd && type === "mouseup" && event.button === 2) return;
+
+	var point = this.getSelectionEventPoint(event);
+	if (!point) return;
+
+	if (this.selectionTransform) {
+		if (isMove) this.updateSelectionTransformPreview(event);
+		else if (isEnd) this.finishSelectionTransform();
+		return;
+	}
+
+	if (this.selectionCreate) {
+		var create = this.selectionCreate;
+		var square = !!(event.shiftKey || this.keyMap[16]);
+		if (isMove) {
+			create.previewRect = this.getSelectionRectFromPoints(create.startWorld, point.world, square);
+			if (create.previewRect.width <= 0 || create.previewRect.height <= 0) create.previewRect = null;
+			this.effectsCanvas.style.cursor = "crosshair";
+			this.renderSelectionScene();
+			return;
+		}
+		if (isStart) {
+			if (!create.pointerDown) {
+				create.pointerDown = true;
+				this.startSelectionWindowTracking();
+				create.previewRect = this.getSelectionRectFromPoints(create.startWorld, point.world, square);
+				if (create.previewRect.width <= 0 || create.previewRect.height <= 0) create.previewRect = null;
+				this.renderSelectionScene();
+			}
+			return;
+		}
+		if (isEnd) {
+			if (!create.pointerDown) return;
+			create.pointerDown = false;
+			var previewRect = this.getSelectionRectFromPoints(create.startWorld, point.world, square);
+			var screenDx = point.screen[0] - create.startScreen[0];
+			var screenDy = point.screen[1] - create.startScreen[1];
+			if (screenDx * screenDx + screenDy * screenDy <= 9) {
+				create.previewRect = null;
+				this.stopSelectionWindowTracking();
+				this.renderSelectionScene();
+				return;
+			}
+			if (previewRect.width > 0 && previewRect.height > 0) {
+				this.finishSelectionCreate(previewRect);
+			} else {
+				create.previewRect = null;
+				this.stopSelectionWindowTracking();
+				this.renderSelectionScene();
+			}
+			return;
+		}
+		return;
+	}
+
+	if (isMove) {
+		if (!this.selection) {
+			this.effectsCanvas.style.cursor = "cell";
+			return;
+		}
+		var selectionScreen = this.getSelectionScreenRect(this.selection);
+		var hidden = !this.isActiveLayerVisible();
+		var hoverHandle = this.getSelectionHandleAtPoint(point.screen, selectionScreen, isTouch);
+		if (hoverHandle) {
+			this.effectsCanvas.style.cursor = hidden ? "not-allowed" : this.getSelectionHandleCursor(hoverHandle);
+		} else if (selectionScreen && point.screen[0] >= selectionScreen.left &&
+		           point.screen[0] <= selectionScreen.left + selectionScreen.width &&
+		           point.screen[1] >= selectionScreen.top &&
+		           point.screen[1] <= selectionScreen.top + selectionScreen.height) {
+			this.effectsCanvas.style.cursor = hidden ? "not-allowed" : "move";
+		} else {
+			this.effectsCanvas.style.cursor = "cell";
+		}
+		return;
+	}
+
+	if (isStart) {
+		if (this.selection) {
+			var currentScreen = this.getSelectionScreenRect(this.selection);
+			var layerHidden = !this.isActiveLayerVisible();
+			var handle = this.getSelectionHandleAtPoint(point.screen, currentScreen, isTouch);
+			var inside = currentScreen && point.screen[0] >= currentScreen.left &&
+				point.screen[0] <= currentScreen.left + currentScreen.width &&
+				point.screen[1] >= currentScreen.top &&
+				point.screen[1] <= currentScreen.top + currentScreen.height;
+			if (handle) {
+				if (layerHidden) {
+					this.dispatchEvent({ type: "moveerror", message: "This layer is hidden. Show it or choose another layer to move from." });
+					return;
+				}
+				this.startSelectionResize(event, point, handle);
+				return;
+			}
+			if (inside) {
+				if (layerHidden) {
+					this.dispatchEvent({ type: "moveerror", message: "This layer is hidden. Show it or choose another layer to move from." });
+					return;
+				}
+				this.startSelectionMoveDrag(event, point);
+				return;
+			}
+		}
+		this.selectionTransform = null;
+		this.selection = null;
+		this.selectionCreate = {
+			startWorld: [point.world[0], point.world[1]],
+			startScreen: [point.screen[0], point.screen[1]],
+			pointerDown: true,
+			previewRect: null,
+			moved: false
+		};
+		this.startSelectionWindowTracking();
+		this.effectsCanvas.style.cursor = "crosshair";
+		this.renderSelectionScene();
+		this.dispatchSelectionChange();
+		return;
+	}
 };
 
 Paint.prototype.startMovePlacement = function startMovePlacement (from, to, mode) {
@@ -2237,51 +3600,40 @@ Paint.prototype.startMovePlacement = function startMovePlacement (from, to, mode
 	var width = Math.abs(to[0] - from[0]);
 	var height = Math.abs(to[1] - from[1]);
 	if (width <= 0 || height <= 0) return false;
-	if (width > this.MOVE_MAX_PIXELS || height > this.MOVE_MAX_PIXELS || width * height > this.MOVE_MAX_PIXELS) {
-		this.dispatchEvent({ type: "moveerror", message: "This selection is too large to move or copy (maximum 500,000 pixels)." });
+	var rect = { x: x, y: y, width: width, height: height };
+	var captured = this.captureSelectionPatch(state, rect);
+	if (captured.error) {
+		this.dispatchEvent({ type: "moveerror", message: captured.message });
 		return false;
 	}
 
-	var patchCanvas = this.renderLayerRectToCanvas(state, x, y, width, height);
-	var patchData = patchCanvas.getContext("2d").getImageData(0, 0, width, height).data;
-	var hasPixels = false;
-	for (var k = 3; k < patchData.length; k += 4) {
-		if (patchData[k] !== 0) {
-			hasPixels = true;
-			break;
-		}
+	if (!this.selection || this.selection.layerId !== this.activeLayerId ||
+	    this.selection.x !== x || this.selection.y !== y ||
+	    this.selection.width !== width || this.selection.height !== height) {
+		this.selection = {
+			layerId: this.activeLayerId,
+			x: x,
+			y: y,
+			width: width,
+			height: height
+		};
 	}
-	if (!hasPixels) {
-		this.dispatchEvent({ type: "moveerror", message: "The selected area is empty." });
-		return false;
-	}
-
-	var dataUrl;
-	try {
-		dataUrl = patchCanvas.toDataURL("image/png");
-	} catch (e) {
-		console.error("Could not capture move selection", e);
-		this.dispatchEvent({ type: "moveerror", message: "Could not capture the selected area." });
-		return false;
-	}
-	if (dataUrl.length > this.MOVE_MAX_IMAGE_CHARS) {
-		this.dispatchEvent({ type: "moveerror", message: "This selection is too complex to move or copy." });
-		return false;
-	}
-
-	this.registerPatchCanvas(dataUrl, patchCanvas);
+	this.selectionCreate = null;
+	this.selectionTransform = null;
+	this.stopSelectionWindowTracking();
 	this.movePlacement = {
 		mode: mode,
 		layerId: this.activeLayerId,
 		state: state,
-		from: { x: x, y: y, width: width, height: height },
-		patchCanvas: patchCanvas,
-		dataUrl: dataUrl,
+		from: rect,
+		patchCanvas: captured.patchCanvas,
+		dataUrl: captured.dataUrl,
 		previewX: x,
 		previewY: y
 	};
 	this.effectsCanvas.style.cursor = "move";
 	this.drawMovePlacementPreview();
+	this.dispatchSelectionChange();
 	this.dispatchEvent({ type: "cursorstatechange" });
 	return true;
 };
@@ -2358,8 +3710,17 @@ Paint.prototype.finishMovePlacement = function finishMovePlacement (event) {
 
 	this.movePlacement = null;
 	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
-	this.effectsCanvas.style.cursor = "cell";
+	this.effectsCanvas.style.cursor = this.current_tool === "select" ? "cell" : "";
+	this.selection = {
+		layerId: placement.layerId,
+		x: placement.previewX,
+		y: placement.previewY,
+		width: placement.from.width,
+		height: placement.from.height
+	};
 	this.addUserDrawing(drawing);
+	if (this.current_tool === "select") this.renderSelectionScene();
+	this.dispatchSelectionChange();
 	this.dispatchEvent({ type: "cursorstatechange" });
 };
 
@@ -2367,7 +3728,9 @@ Paint.prototype.cancelMovePlacement = function cancelMovePlacement () {
 	if (!this.movePlacement) return;
 	this.movePlacement = null;
 	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
-	this.effectsCanvas.style.cursor = "cell";
+	this.effectsCanvas.style.cursor = this.current_tool === "select" ? "cell" : "";
+	if (this.current_tool === "select") this.renderSelectionScene();
+	this.dispatchSelectionChange();
 	this.dispatchEvent({ type: "cursorstatechange" });
 };
 
@@ -2387,6 +3750,8 @@ Paint.prototype.drawMoveDrawing = function drawMoveDrawing (context, drawing, ti
 	var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
 	var drew = false;
 
+	context.save();
+	if (drawing.clip) this.applyWorldClip(context, drawing.clip);
 	if (cut) {
 		context.save();
 		context.globalCompositeOperation = "destination-out";
@@ -2414,6 +3779,7 @@ Paint.prototype.drawMoveDrawing = function drawMoveDrawing (context, drawing, ti
 		maxY = Math.max(maxY, drawing.y + drawing.height - 1);
 		drew = true;
 	}
+	context.restore();
 
 	if (drew && tiledCanvas) {
 		tiledCanvas.drawingRegion(minX, minY, maxX, maxY, 0);
@@ -2511,6 +3877,10 @@ Paint.prototype.startImagePlacement = function startImagePlacement (dataUrl, sou
 	}
 	if (!dataUrl || !sourceWidth || !sourceHeight) return false;
 
+	this.selectionCreate = null;
+	this.selectionTransform = null;
+	this.stopSelectionWindowTracking();
+
 	var aspect = sourceWidth / sourceHeight;
 	var initialScale = Math.min(1, this.IMAGE_IMPORT_INITIAL_SIZE / Math.max(sourceWidth, sourceHeight));
 	var width = Math.max(1, Math.round(sourceWidth * initialScale));
@@ -2538,6 +3908,7 @@ Paint.prototype.startImagePlacement = function startImagePlacement (dataUrl, sou
 	};
 	this.effectsCanvas.style.cursor = "crosshair";
 	this.drawImagePlacementPreview();
+	this.dispatchSelectionChange();
 	this.dispatchEvent({ type: "cursorstatechange" });
 	return true;
 };
@@ -2560,6 +3931,8 @@ Paint.prototype.drawImagePlacementPreview = function drawImagePlacementPreview (
 	var height = placement.height * zoom;
 
 	ctx.save();
+	var selectionClip = this.getSelectionClip();
+	if (selectionClip) this.applyScreenClip(ctx, selectionClip);
 	if (typeof ctx.setLineDash === "function") ctx.setLineDash([5, 4]);
 	ctx.lineWidth = 2;
 	ctx.strokeStyle = "#456789";
@@ -2673,6 +4046,8 @@ Paint.prototype.finishImagePlacement = function finishImagePlacement () {
 	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
 	this.effectsCanvas.style.cursor = "";
 	this.addUserDrawing(drawing);
+	if (this.current_tool === "select") this.renderSelectionScene();
+	this.dispatchSelectionChange();
 	this.dispatchEvent({ type: "cursorstatechange" });
 };
 
@@ -2681,6 +4056,8 @@ Paint.prototype.cancelImagePlacement = function cancelImagePlacement () {
 	this.imagePlacement = null;
 	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
 	this.effectsCanvas.style.cursor = "";
+	if (this.current_tool === "select") this.renderSelectionScene();
+	this.dispatchSelectionChange();
 	this.dispatchEvent({ type: "cursorstatechange" });
 };
 
@@ -2696,6 +4073,7 @@ Paint.prototype.drawImageDrawing = function drawImageDrawing (context, drawing, 
 	if (!image) return;
 
 	context.save();
+	if (drawing.clip) this.applyWorldClip(context, drawing.clip);
 	context.imageSmoothingEnabled = true;
 	context.drawImage(image, drawing.x, drawing.y, drawing.width, drawing.height);
 	context.restore();
@@ -2815,9 +4193,12 @@ Paint.prototype.drawPathTiledCanvas = function drawPathTiledCanvas (path, ctx, t
 	if (this.hasPressurePoints(path)) {
 		var pressureBounds = this.getPathBounds(path);
 		if (!pressureBounds) return;
+		ctx.save();
+		if (path.clip) this.applyWorldClip(ctx, path.clip);
 		this.drawPressurePath(ctx, path, function (point) {
 			return [point[0], point[1] + this.FIX_CANVAS_PIXEL_SIZE];
 		}.bind(this), 1);
+		ctx.restore();
 		tiledCanvas.drawingRegion(pressureBounds.minX, pressureBounds.minY, pressureBounds.maxX, pressureBounds.maxY, path.size);
 		tiledCanvas.execute();
 		this.redrawFrames();
@@ -2830,6 +4211,7 @@ Paint.prototype.drawPathTiledCanvas = function drawPathTiledCanvas (path, ctx, t
 		var pointX = point[0],
 		    pointY = point[1] + this.FIX_CANVAS_PIXEL_SIZE;
 		ctx.save();
+		if (path.clip) this.applyWorldClip(ctx, path.clip);
 		if (path.erase) {
 			ctx.globalCompositeOperation = "destination-out";
 			ctx.fillStyle = "#000000";
@@ -2857,6 +4239,7 @@ Paint.prototype.drawPathTiledCanvas = function drawPathTiledCanvas (path, ctx, t
 
 	// Start on the first point
 	ctx.save();
+	if (path.clip) this.applyWorldClip(ctx, path.clip);
 	ctx.beginPath();
 	ctx.moveTo(path.points[0][0], path.points[0][1] + this.FIX_CANVAS_PIXEL_SIZE); // Might not be necessary
 
@@ -2906,12 +4289,15 @@ Paint.prototype.drawPath = function drawPath (path, ctx, tiledCanvas) {
 	}
 
 	if (this.hasPressurePoints(path)) {
+		ctx.save();
+		if (path.clip) this.applyScreenClip(ctx, path.clip);
 		this.drawPressurePath(ctx, path, function (point) {
 			return [
 				(point[0] - this.public.leftTopX) * this.public.zoom,
 				(point[1] - this.public.leftTopY) * this.public.zoom + this.FIX_CANVAS_PIXEL_SIZE
 			];
 		}.bind(this), this.public.zoom);
+		ctx.restore();
 		return;
 	}
 
@@ -2929,6 +4315,8 @@ Paint.prototype.drawPath = function drawPath (path, ctx, tiledCanvas) {
 			ctx.fillStyle = path.color.toRgbString();
 		}
 
+		ctx.save();
+		if (path.clip) this.applyScreenClip(ctx, path.clip);
 		if (path.captype == "square") {
 			ctx.fillRect(pointX - radius, pointY - radius, radius * 2, radius * 2);
 		} else {
@@ -2936,10 +4324,13 @@ Paint.prototype.drawPath = function drawPath (path, ctx, tiledCanvas) {
 			ctx.arc(pointX, pointY, radius, 0, 2 * Math.PI, false);
 			ctx.fill();
 		}
+		ctx.restore();
 		return;
 	}
 
 	// Start on the first point
+	ctx.save();
+	if (path.clip) this.applyScreenClip(ctx, path.clip);
 	ctx.beginPath();
 	var x = path.points[0][0] - this.public.leftTopX,
 	    y = path.points[0][1] - this.public.leftTopY;
@@ -2989,6 +4380,7 @@ Paint.prototype.drawPath = function drawPath (path, ctx, tiledCanvas) {
     }
 
 	ctx.stroke();
+	ctx.restore();
 };
 
 Paint.prototype.redrawLocals = function redrawLocals (noclear) {
@@ -3064,6 +4456,7 @@ Paint.prototype.undodrawings = function undodrawings (socketid, all) {
 		var state = this.layerStates[this.layerOrder[layerIndex]];
 		if (state) this.reapplyBackgroundDrawings(state);
 	}
+	this.reapplyActiveEraserPreviews();
 	this.redrawFrames();
 };
 
@@ -3095,9 +4488,14 @@ Paint.prototype.redodrawings = function redodrawings (socketid, drawing) {
 };
 
 Paint.prototype.addPath = function addPath (id, props) {
+	if (this.paths[id] && this.paths[id] !== props) {
+		var oldPath = this.paths[id];
+		if (oldPath.erase) this.discardEraserPreviewAndRebuild(oldPath);
+	}
 	props.layer = this.resolveLayerId(props.layer);
 	this.paths[id] = props;
 	this.paths[id].points = this.paths[id].points || [];
+	if (this.paths[id].erase && this.paths[id].points.length) this.updateEraserPreview(this.paths[id]);
 	this.redrawPaths();
 	this.redrawFrames();
 };
@@ -3109,6 +4507,7 @@ Paint.prototype.addPathPoint = function addPathPoint (id, point) {
 	}
 
 	this.paths[id].points.push(point);
+	if (this.paths[id].erase) this.updateEraserPreview(this.paths[id]);
 	this.redrawPaths();
 	this.redrawFrames();
 };
@@ -3152,7 +4551,7 @@ Paint.prototype.finalizePath = function finalizePath (id) {
 	var layerState = this.getDrawingLayerState(this.paths[id]);
 	this.paths[id].layer = layerState.id;
 	if (this.paths[id].erase) {
-		this.applyEraserPath(this.paths[id], layerState);
+		this.commitEraserPreview(this.paths[id], layerState);
 	} else {
 		this.drawPath(this.paths[id], layerState.public.context, layerState.public);
 	}
@@ -3161,6 +4560,10 @@ Paint.prototype.finalizePath = function finalizePath (id) {
 };
 
 Paint.prototype.removePath = function removePath (id) {
+	var path = this.paths[id];
+	if (path && path.erase && this.getEraserPreviewState(path)) {
+		this.discardEraserPreviewAndRebuild(path);
+	}
 	delete this.paths[id];
 	this.redrawPaths();
 };
@@ -3184,6 +4587,10 @@ Paint.prototype.removePathPoint = function removePathPoint (id, point) {
 Paint.prototype.addUserDrawing = function addUserDrawing (drawing) {
 	if (!this.isActiveLayerVisible()) return;
 	drawing.layer = this.activeLayerId;
+	if (drawing.type !== "move" && typeof drawing.clip === "undefined") {
+		var selectionClip = this.getSelectionClip();
+		if (selectionClip) drawing.clip = selectionClip;
+	}
 	this.drawDrawing("local", drawing);
 	this.localDrawings.push(drawing);
 
@@ -3198,14 +4605,17 @@ Paint.prototype.addUserDrawing = function addUserDrawing (drawing) {
 Paint.prototype.addUserPath = function addUserPath (captype, erase) {
 	if (!this.isActiveLayerVisible()) return;
 	erase = !!erase;
-	this.localUserPaths.push({
+	var path = {
 		type: "path",
         captype: captype,
 		color: erase ? tinycolor("#000000") : this.current_color,
 		size: this.current_size,
 		layer: this.activeLayerId,
 		erase: erase
-	});
+	};
+	var selectionClip = this.getSelectionClip();
+	if (selectionClip) path.clip = selectionClip;
+	this.localUserPaths.push(path);
 
 	this.dispatchEvent({
 		type: "startuserpath",
@@ -3224,6 +4634,7 @@ Paint.prototype.addUserPathPoint = function dispatchPathPoint (point) {
 		removePathPoint: this.removeUserPathPoint.bind(this, lastPath, point)
 	});
 
+	if (lastPath.erase) this.updateEraserPreview(lastPath);
 	this.redrawPaths();
 };
 
@@ -3240,28 +4651,42 @@ Paint.prototype.endUserPath = function endUserPath () {
 };
 
 Paint.prototype.removeUserPathPoint = function removeUserPathPoint (path, point) {
+	var removed = false;
 	for (var k = 0; k < path.points.length; k++) {
 		if (path.points[k] == point) {
 			path.points.splice(k, 1);
-			return;
+			removed = true;
+			break;
 		}
+	}
+
+	if (removed) {
+		if (path.erase) {
+			var state = this.getEraserPreviewState(path);
+			if (state && state.appliedPointCount > path.points.length) {
+				this.restartEraserPreview(path);
+			}
+		}
+		this.redrawPaths();
 	}
 };
 
 Paint.prototype.removeUserPath = function removeUserPath (path, finalize, id) {
 	path.socketid = id;
 	path.layer = this.resolveLayerId(path.layer);
-	this.publicdrawings.push(path);
 	for (var k = 0; k < this.localUserPaths.length; k++) {
 		if (this.localUserPaths[k] == path) {
-            if (finalize) {
-                var layerState = this.getDrawingLayerState(path);
-                if (path.erase) {
-                    this.applyEraserPath(path, layerState);
-                } else {
-                    this.drawPath(path, layerState.public.context, layerState.public);
-                }
-            }
+			if (finalize) {
+				var layerState = this.getDrawingLayerState(path);
+				this.publicdrawings.push(path);
+				if (path.erase) {
+					this.commitEraserPreview(path, layerState);
+				} else {
+					this.drawPath(path, layerState.public.context, layerState.public);
+				}
+			} else if (path.erase) {
+				this.discardEraserPreviewAndRebuild(path);
+			}
 
 			this.localUserPaths.splice(k, 1);
 			this.redrawPaths();
@@ -3269,6 +4694,7 @@ Paint.prototype.removeUserPath = function removeUserPath (path, finalize, id) {
 		}
 	}
 
+	if (path.erase) this.discardEraserPreviewAndRebuild(path);
 	return false;
 };
 
@@ -3415,7 +4841,7 @@ Paint.prototype.exectool = function exectool (event) {
 			if (event.type === "mousedown" || event.type === "touchstart") {
 				this.dispatchEvent({ type: "blockeddrawing" });
 			}
-		} else if (this.rightClick && event.altKey) { // right click
+		} else if (this.current_tool !== "select" && this.rightClick && event.altKey) { // right click
 			this.tools["change_size"](this, event);
 		} else if (this.leftClick && this.keyMap[82]) {
 			this.tools["change_rotation"](this, event);
@@ -3458,6 +4884,7 @@ Paint.prototype.getCursorState = function getCursorState () {
 Paint.prototype.changeTool = function changeTool (tool) {
 	if (this.movePlacement) this.cancelMovePlacement();
 	if (this.imagePlacement) this.cancelImagePlacement();
+	var previousTool = this.current_tool;
 	if (this.disableDrawing && this.isDrawingTool(tool)) tool = "grab";
 	this.exectool("remove");
 	this.current_tool = tool;
@@ -3473,6 +4900,8 @@ Paint.prototype.changeTool = function changeTool (tool) {
 
 	this.controls.byName[tool].input.classList.add("paint-selected-tool");
 	this.exectool("setup");
+	if (tool === "select") this.renderSelectionScene();
+	if (this.selection || previousTool === "select") this.dispatchSelectionChange();
 	this.dispatchEvent({ type: "cursorstatechange" });
 };
 
@@ -3688,7 +5117,7 @@ Paint.prototype.createControlArray = function createControlArray () {
 		name: "select",
 		type: "button",
 		image: "images/icons/select.png",
-		title: "Change tool to select",
+		title: "Select a region (drag or two-click; drag inside to move, Alt-drag to copy, drag handles to resize)",
 		value: "select",
 		action: this.changeTool.bind(this)
 	}, {
@@ -3764,6 +5193,8 @@ Paint.prototype.createControlArray = function createControlArray () {
 		text: "Tool color",
 		value: "#FFFFFF",
 		title: "Change the color of the tool",
+		paletteStorageKey: this.getStorageKey("palette"),
+		colorModelStorageKey: this.getStorageKey("colorModel"),
 		action: this._changeColor.bind(this)
 	}/*, {
 		name: "gradient",
@@ -3798,9 +5229,11 @@ Paint.prototype.zoomToPoint = function zoomToPoint(zoomFactor, pointX, pointY){
 
 	this.goto(newX, newY);
 
-	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
+	if (this.current_tool === "select") this.refreshSelectionOverlay();
+	else this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
 	this.redrawPaths();
 	this.redrawFrames();
+	this.dispatchSelectionChange();
 }
 
 Paint.prototype.zoomAbsolute = function zoomAbsolute (zoomFactor) {
@@ -3822,9 +5255,11 @@ Paint.prototype.zoomAbsolute = function zoomAbsolute (zoomFactor) {
 
 	this.goto(newX, newY);
 
-	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
+	if (this.current_tool === "select") this.refreshSelectionOverlay();
+	else this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
 	this.redrawPaths();
 	this.redrawFrames();
+	this.dispatchSelectionChange();
 };
 
 Paint.prototype.absoluteZoomLayers = function absoluteZoomLayers (zoomFactor) {
@@ -3982,6 +5417,8 @@ Paint.prototype.drawCurvePreview = function drawCurvePreview (cursorPoint) {
 	if (previewPoints.length >= 2) {
 		var sampled = this.sampleCurveThroughPoints(previewPoints);
 		ctx.save();
+		var curveClip = this.getSelectionClip();
+		if (curveClip) this.applyScreenClip(ctx, curveClip);
 		ctx.beginPath();
 		for (var k = 0; k < sampled.length; k++) {
 			var x = (sampled[k][0] - this.local.leftTopX) * this.local.zoom;
@@ -4107,7 +5544,11 @@ Paint.prototype.addBlendDab = function addBlendDab (state, targetPoint, scaledPo
 	var worldX = this.local.leftTopX + scaledPoint[0] / this.local.zoom;
 	var worldY = this.local.leftTopY + scaledPoint[1] / this.local.zoom;
 	state.dabs.push([worldX, worldY, radius, hex, alpha]);
+	this.effectsCanvasCtx.save();
+	var previewClip = this.getSelectionClip();
+	if (previewClip) this.applyScreenClip(this.effectsCanvasCtx, previewClip);
 	this.drawBlendDab(this.effectsCanvasCtx, targetPoint[0], targetPoint[1], radius * this.local.zoom, hex, alpha);
+	this.effectsCanvasCtx.restore();
 };
 
 Paint.prototype.spawnSprayDab = function spawnSprayDab (state) {
@@ -4137,6 +5578,8 @@ Paint.prototype.spawnSprayBurst = function spawnSprayBurst (state, count) {
 Paint.prototype.drawSprayPreview = function drawSprayPreview (x, y, radius, color) {
 	var context = this.effectsCanvasCtx;
 	context.save();
+	var previewClip = this.getSelectionClip();
+	if (previewClip) this.applyScreenClip(context, previewClip);
 	context.fillStyle = color && typeof color.toRgbString === "function" ? color.toRgbString() : tinycolor(color || "#000000").toRgbString();
 	context.beginPath();
 	context.arc(x, y, radius, 0, 2 * Math.PI, false);
@@ -4391,7 +5834,9 @@ Paint.prototype.tools = {
 	},
 	select: function select (paint, event) {
 		if (event == "remove") {
-			delete paint.lastSelectPoint;
+			paint.stopSelectionWindowTracking();
+			paint.selectionCreate = null;
+			paint.selectionTransform = null;
 			paint.effectsCanvas.style.cursor = "";
 
 			if (typeof paint.effectsCanvasCtx.setLineDash == "function")
@@ -4400,65 +5845,12 @@ Paint.prototype.tools = {
 			return;
 		}
 
-		paint.effectsCanvas.style.cursor = "cell";
-
-		// Get the coordinates relative to the canvas
-		var targetCoords = paint.getCoords(event);
-		var scaledCoords = paint.scaledCoords(targetCoords, event);
-
-		if ((event.type == "mousedown" || event.type == "touchstart") && !paint.lastSelectPoint) {
-			paint.lastSelectPoint = scaledCoords;
+		if (event == "setup") {
+			paint.effectsCanvas.style.cursor = "cell";
+			return;
 		}
 
-		if (event.type == "mouseup" || event.type == "touchend") {
-			if (!paint.lastSelectPoint) return;
-			// If mouseup is on the same point as mousedown we switch behaviour by making
-			// a box between two clicks instead of dragging the box around
-			if (paint.lastSelectPoint[0] == scaledCoords[0] && paint.lastSelectPoint[1] == scaledCoords[1]) {
-				return;
-			}
-
-			var x1 = Math.round(paint.local.leftTopX + (paint.lastSelectPoint[0] / paint.local.zoom));
-			var y1 = Math.round(paint.local.leftTopY + (paint.lastSelectPoint[1] / paint.local.zoom));
-
-			var x2 = Math.round(paint.local.leftTopX + (scaledCoords[0] / paint.local.zoom));
-			var y2 = Math.round(paint.local.leftTopY + (scaledCoords[1] / paint.local.zoom));
-
-			paint.dispatchEvent({
-				type: "select",
-				from: [x1, y1],
-				to: [x2, y2]
-			});
-
-			delete paint.lastSelectPoint;
-			paint.effectsCanvasCtx.clearRect(0, 0, paint.effectsCanvas.width, paint.effectsCanvas.height);
-		}
-
-		if ((event.type == "mousemove" || event.type == "touchmove") && paint.lastSelectPoint) {
-			paint.effectsCanvasCtx.clearRect(0, 0, paint.effectsCanvas.width, paint.effectsCanvas.height);
-
-			var x1 = scaledCoords[0];
-			var y1 = scaledCoords[1];
-			var x2 = paint.lastSelectPoint[0];
-			var y2 = paint.lastSelectPoint[1];
-
-			var minX = Math.min(x1, x2);
-			var minY = Math.min(y1, y2);
-
-			var width = Math.abs(x1 - x2);
-			var height = Math.abs(y1 - y2);
-
-			var context = paint.effectsCanvasCtx;
-			context.beginPath();
-
-			if (typeof context.setLineDash == "function")
-				context.setLineDash([4]);
-
-			context.rect(minX, minY, width, height);
-			context.lineWidth = 2;
-			context.strokeStyle = "darkgray";
-			context.stroke();
-		}	
+		paint.handleSelectToolEvent(event);
 	},
 	grab: function grab (paint, event) {
 		// Tool canceled or deselected
@@ -4535,6 +5927,9 @@ Paint.prototype.tools = {
 
 			// TODO refactor this to use drawFunctions
 			var context = paint.effectsCanvasCtx;
+			context.save();
+			var lineClip = paint.getSelectionClip();
+			if (lineClip) paint.applyScreenClip(context, lineClip);
 			context.beginPath();
 			context.moveTo(paint.lastLinePoint[0], paint.lastLinePoint[1]);
 			context.lineTo(scaledCoords[0], scaledCoords[1]);			
@@ -4548,6 +5943,7 @@ Paint.prototype.tools = {
 				context.lineCap = "round";
 			}
 			context.stroke();
+			context.restore();
 		}
 	},
 	curve: function curve (paint, event) {
@@ -4716,7 +6112,8 @@ Paint.prototype.tools = {
 
 		var worldX = Math.floor(layerState.background.leftTopX + scaledCoords[0] / layerState.background.zoom);
 		var worldY = Math.floor(layerState.background.leftTopY + scaledCoords[1] / layerState.background.zoom);
-		var fill = paint.computeFill(layerState, worldX, worldY);
+		var selectionClip = paint.getSelectionClip();
+		var fill = paint.computeFill(layerState, worldX, worldY, selectionClip);
 		if (fill.error) {
 			paint.dispatchEvent({ type: "fillerror", message: fill.error });
 			return;
@@ -4739,6 +6136,7 @@ Paint.prototype.tools = {
 			size: 0,
 			layer: layerState.id
 		};
+		if (selectionClip) drawing.clip = selectionClip;
 
 		if (fill.truncated || fill.pixelCount >= paint.FILL_WARNING_THRESHOLD) {
 			paint.dispatchEvent({
@@ -4989,10 +6387,13 @@ Paint.prototype.tools = {
 
 Paint.prototype.drawFunctions = {
 	brush: function (context, drawing, tiledCanvas) {
+		context.save();
+		if (drawing.clip) this.applyWorldClip(context, drawing.clip);
 		context.beginPath();
 		context.arc(drawing.x, drawing.y, drawing.size, 0, 2 * Math.PI, true);
 		context.fillStyle = drawing.color.toRgbString();
 		context.fill();
+		context.restore();
 
 		if (tiledCanvas) {
 			tiledCanvas.drawingRegion(drawing.x, drawing.y, drawing.x, drawing.y, drawing.size);
@@ -5000,8 +6401,11 @@ Paint.prototype.drawFunctions = {
 		}
 	},
 	block: function (context, drawing, tiledCanvas) {
+		context.save();
+		if (drawing.clip) this.applyWorldClip(context, drawing.clip);
 		context.fillStyle = drawing.color.toRgbString();
 		context.fillRect(drawing.x, drawing.y, drawing.size, drawing.size);
+		context.restore();
 
 		if (tiledCanvas) {
 			tiledCanvas.drawingRegion(drawing.x, drawing.y, drawing.x, drawing.y, drawing.size);
@@ -5009,6 +6413,8 @@ Paint.prototype.drawFunctions = {
 		}
 	},
 	line: function (context, drawing, tiledCanvas) {
+		context.save();
+		if (drawing.clip) this.applyWorldClip(context, drawing.clip);
 		context.beginPath();
 
 		context.moveTo(drawing.x, drawing.y + this.FIX_CANVAS_PIXEL_SIZE);
@@ -5026,6 +6432,7 @@ Paint.prototype.drawFunctions = {
 		}
 
 		context.stroke();
+		context.restore();
 		
 		if (tiledCanvas) {
 			tiledCanvas.drawingRegion(drawing.x, drawing.y, drawing.x1, drawing.y1, drawing.size);
@@ -5040,6 +6447,7 @@ Paint.prototype.drawFunctions = {
 		var color = drawing.color && typeof drawing.color.toRgbString === "function" ? drawing.color.toRgbString() : tinycolor(drawing.color || "#000000").toRgbString();
 
 		context.save();
+		if (drawing.clip) this.applyWorldClip(context, drawing.clip);
 		context.font = drawing.size + "px Verdana, Geneva, sans-serif";
 		context.fillStyle = color;
 		if (rotation) {
@@ -5093,6 +6501,7 @@ Paint.prototype.drawFunctions = {
 		var drew = false;
 
 		context.save();
+		if (drawing.clip) this.applyWorldClip(context, drawing.clip);
 		if (drawing.behind) context.globalCompositeOperation = "destination-over";
 		context.fillStyle = color.toRgbString();
 		for (var k = 0; k < drawing.rects.length; k++) {
@@ -5126,6 +6535,8 @@ Paint.prototype.drawFunctions = {
 
 		var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
 		var drew = false;
+		context.save();
+		if (drawing.clip) this.applyWorldClip(context, drawing.clip);
 		for (var k = 0; k < drawing.dabs.length; k++) {
 			var dab = drawing.dabs[k];
 			if (!Array.isArray(dab) || dab.length < 4) continue;
@@ -5139,6 +6550,7 @@ Paint.prototype.drawFunctions = {
 			maxY = Math.max(maxY, y + radius);
 			drew = true;
 		}
+		context.restore();
 
 		if (drew && tiledCanvas) {
 			tiledCanvas.drawingRegion(minX, minY, maxX, maxY, 0);
@@ -5153,6 +6565,7 @@ Paint.prototype.drawFunctions = {
 		var drew = false;
 
 		context.save();
+		if (drawing.clip) this.applyWorldClip(context, drawing.clip);
 		context.fillStyle = color.toRgbString();
 		for (var k = 0; k < drawing.dabs.length; k++) {
 			var dab = drawing.dabs[k];
@@ -5183,6 +6596,7 @@ Paint.prototype.drawFunctions = {
 		var color = drawing.color && typeof drawing.color.toRgbString === "function" ? drawing.color.toRgbString() : (drawing.color || "#000000");
 
 		context.save();
+		if (drawing.clip) this.applyWorldClip(context, drawing.clip);
 		context.font = fontSize + 'px "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif';
 		context.textAlign = "center";
 		context.textBaseline = "middle";
@@ -5357,3 +6771,6 @@ EventDispatcher.prototype = {
 };
 
 EventDispatcher.prototype.apply(Paint.prototype);
+
+
+

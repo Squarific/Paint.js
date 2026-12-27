@@ -41,6 +41,7 @@
         togglePaletteOnly: false,
         showSelectionPalette: true,
         localStorageKey: false,
+        colorModelStorageKey: "paintjs-color-model",
         appendTo: "body",
         maxSelectionSize: 7,
         cancelText: "cancel",
@@ -275,7 +276,7 @@
             allowEmpty = opts.allowEmpty && !isInputTypeColor;
 
         try {
-            if (window.localStorage && window.localStorage.getItem("paintjs-color-model") === "hsl") {
+            if (window.localStorage && opts.colorModelStorageKey && window.localStorage.getItem(opts.colorModelStorageKey) === "hsl") {
                 colorModel = "hsl";
             }
         } catch (e) {}
@@ -787,7 +788,7 @@
             if (colorModel === model) return;
             colorModel = model;
             try {
-                if (window.localStorage) window.localStorage.setItem("paintjs-color-model", colorModel);
+                if (window.localStorage && opts.colorModelStorageKey) window.localStorage.setItem(opts.colorModelStorageKey, colorModel);
             } catch (e) {}
             updateColorSliders();
         }

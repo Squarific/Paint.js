@@ -1,16 +1,18 @@
 var fs = require("fs");
 
-fs.readdir("depends", function (err, files) {
-	if (err) throw err;
+var dependsOrder = [
+	"Controls.js",
+	"GradientCreator.js",
+	"intro.js",
+	"quicksettings.js",
+	"spectrum.js",
+	"TiledCanvas.js"
+];
 
-	var minimizedFile = "";
-	for (var fKey = 0; fKey < files.length; fKey++) {
-		minimizedFile += fs.readFileSync("depends/" + files[fKey], {encoding: "utf-8"});
-	}
-
-	minimizedFile += fs.readFileSync("Paint.js", {encoding: "utf-8"});
-
-	fs.writeFile("Paint.min.js", minimizedFile, function (err) {
-		if (err) throw err;
-	});
-});
+var bundle = "";
+for (var k = 0; k < dependsOrder.length; k++) {
+	bundle += fs.readFileSync("depends/" + dependsOrder[k], { encoding: "utf-8" });
+}
+bundle += fs.readFileSync("Paint.js", { encoding: "utf-8" });
+bundle = bundle.replace(/\s+$/, "") + "\n";
+fs.writeFileSync("Paint.min.js", bundle, { encoding: "utf-8" });
