@@ -118,7 +118,11 @@ Paint.prototype.defaultSettings = {
 	gridLineWidth: 1,
 	hiddenControls: [],
 	customControls: [],
-	shortcutStorageKey: "paintjs-keybindings"
+	storageKeys: {
+		shortcuts: "paintjs-keybindings",
+		palette: "paintjs-palette",
+		colorModel: "paintjs-color-model"
+	}
 };
 
 Paint.prototype.defaultShortcuts = [
@@ -139,10 +143,10 @@ Paint.prototype.defaultShortcuts = [
 	{ id: "toggleAdvancedOptions", label: "Toggle advanced options", key: 65 }
 ];
 
-Paint.prototype.SHORTCUT_STORAGE_KEY = "paintjs-keybindings";
-
-Paint.prototype.getShortcutStorageKey = function getShortcutStorageKey () {
-	return this.settings.shortcutStorageKey || this.SHORTCUT_STORAGE_KEY;
+Paint.prototype.getStorageKey = function getStorageKey (name) {
+	var keys = this.settings && this.settings.storageKeys;
+	if (keys && typeof keys[name] !== "undefined") return keys[name];
+	return this.defaultSettings.storageKeys[name];
 };
 
 Paint.prototype.normalizeShortcutKey = function normalizeShortcutKey (key) {
@@ -178,9 +182,12 @@ Paint.prototype.loadShortcuts = function loadShortcuts () {
 	}
 
 	var stored = null;
+	var storageKey = this.getStorageKey("shortcuts");
 	try {
-		var raw = localStorage.getItem(this.getShortcutStorageKey());
-		if (raw) stored = JSON.parse(raw);
+		if (storageKey) {
+			var raw = localStorage.getItem(storageKey);
+			if (raw) stored = JSON.parse(raw);
+		}
 	} catch (e) {
 		stored = null;
 	}
@@ -235,8 +242,10 @@ Paint.prototype.loadShortcuts = function loadShortcuts () {
 };
 
 Paint.prototype.saveShortcuts = function saveShortcuts () {
+	var storageKey = this.getStorageKey("shortcuts");
+	if (!storageKey) return;
 	try {
-		localStorage.setItem(this.getShortcutStorageKey(), JSON.stringify(this.shortcuts));
+		localStorage.setItem(storageKey, JSON.stringify(this.shortcuts));
 	} catch (e) {
 		console.error("Could not save keybindings", e);
 	}
@@ -300,8 +309,10 @@ Paint.prototype.resetKeybindings = function resetKeybindings () {
 		var def = this.defaultShortcuts[k];
 		this.shortcuts[def.id] = def.key;
 	}
+	var storageKey = this.getStorageKey("shortcuts");
+	if (!storageKey) return;
 	try {
-		localStorage.removeItem(this.getShortcutStorageKey());
+		localStorage.removeItem(storageKey);
 	} catch (e) {
 		console.error("Could not reset keybindings", e);
 	}
@@ -5182,6 +5193,8 @@ Paint.prototype.createControlArray = function createControlArray () {
 		text: "Tool color",
 		value: "#FFFFFF",
 		title: "Change the color of the tool",
+		paletteStorageKey: this.getStorageKey("palette"),
+		colorModelStorageKey: this.getStorageKey("colorModel"),
 		action: this._changeColor.bind(this)
 	}/*, {
 		name: "gradient",

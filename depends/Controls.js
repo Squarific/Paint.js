@@ -254,7 +254,8 @@ Controls.prototype.constructors.color = function createColorInput (control) {
 				palette: control.palette || Controls.prototype.defaultColorPalette,
 				maxSelectionSize: 32,
 				clickoutFiresChange: true,
-				localStorageKey: "paintjs-palette",
+				localStorageKey: typeof control.paletteStorageKey !== "undefined" ? control.paletteStorageKey : "paintjs-palette",
+				colorModelStorageKey: typeof control.colorModelStorageKey !== "undefined" ? control.colorModelStorageKey : "paintjs-color-model",
 				move: function (color) {
 					control.action(color);
 				}
