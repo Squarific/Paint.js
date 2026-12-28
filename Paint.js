@@ -4663,9 +4663,18 @@ Paint.prototype.removePath = function removePath (id) {
 // Remove the given point of the given path
 // Returns true if removed, false if not
 Paint.prototype.removePathPoint = function removePathPoint (id, point) {
-	for (var k = this.paths.points.length - 1; k >= 0; k++) {
-		if (this.paths.points[k] == point) {
-			this.paths.points.splice(k, 1);
+	var path = this.paths[id];
+	if (!path || !Array.isArray(path.points)) return false;
+
+	for (var k = path.points.length - 1; k >= 0; k--) {
+		if (path.points[k] == point) {
+			path.points.splice(k, 1);
+			if (path.erase) {
+				var state = this.getEraserPreviewState(path);
+				if (state && state.appliedPointCount > path.points.length) {
+					this.restartEraserPreview(path);
+				}
+			}
 			this.redrawPaths();
 			return true;
 		}
