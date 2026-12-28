@@ -19,7 +19,21 @@ http://www.anondraw.com
 Dependency
 ==========
 
-	jQuery is required
+jQuery is declared in `package.json` and pinned by `yarn.lock`. The build
+copies it from the installed package to `jquery.js` for the demo.
+
+Building
+========
+
+Install dependencies and build the bundle:
+
+	yarn install
+	yarn build
+
+Or with the repository-pinned Yarn release:
+
+	node .yarn/releases/yarn-4.19.0.cjs install
+	node .yarn/releases/yarn-4.19.0.cjs build
 
 How to use
 ==========

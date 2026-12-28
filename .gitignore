@@ -1,0 +1,5 @@
+# Dependencies
+node_modules/
+
+# Generated browser copy of the npm jQuery dependency (see buildmin.js)
+jquery.js

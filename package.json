@@ -1,0 +1,15 @@
+{
+  "name": "paintjs",
+  "version": "1.0.0",
+  "private": true,
+  "description": "A drawing app that can easily be used to create networked drawing apps.",
+  "main": "Paint.js",
+  "scripts": {
+    "build": "node buildmin.js"
+  },
+  "author": "",
+  "license": "MIT",
+  "dependencies": {
+    "jquery": "^3.7.1"
+  }
+}
