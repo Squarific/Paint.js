@@ -28,17 +28,17 @@ const RAW_RUNTIME_STATE =
       [null, {\
         "packageLocation": "./",\
         "packageDependencies": [\
-          ["jquery", "npm:3.8.0"],\
+          ["jquery", "npm:4.1.0"],\
           ["paintjs", "workspace:."]\
         ],\
         "linkType": "SOFT"\
       }]\
     ]],\
     ["jquery", [\
-      ["npm:3.8.0", {\
-        "packageLocation": "./.yarn/cache/jquery-npm-3.8.0-529504e2fa-e9e8b76404.zip/node_modules/jquery/",\
+      ["npm:4.1.0", {\
+        "packageLocation": "./.yarn/cache/jquery-npm-4.1.0-cc4b22ddbd-e4fff455c4.zip/node_modules/jquery/",\
         "packageDependencies": [\
-          ["jquery", "npm:3.8.0"]\
+          ["jquery", "npm:4.1.0"]\
         ],\
         "linkType": "HARD"\
       }]\
@@ -47,7 +47,7 @@ const RAW_RUNTIME_STATE =
       ["workspace:.", {\
         "packageLocation": "./",\
         "packageDependencies": [\
-          ["jquery", "npm:3.8.0"],\
+          ["jquery", "npm:4.1.0"],\
           ["paintjs", "workspace:."]\
         ],\
         "linkType": "SOFT"\
