@@ -88,7 +88,7 @@
 	window.addEventListener("keypress", this.keypress.bind(this));
 	window.addEventListener("keydown", this.keydown.bind(this));
 	window.addEventListener("keyup", this.keyup.bind(this));
-	window.addEventListener('wheel', this.wheel.bind(this));
+	window.addEventListener('wheel', this.wheel.bind(this), { passive: false });
 
 	//addEventListener didn't work
 	window.onmouseout = function detectAltTab() {
@@ -1450,24 +1450,23 @@ Paint.prototype.keyup = function keyup (event) {
 	}
 };
 
-Paint.prototype.wheel = function wheel (event) { // <---- new function
-	if (this.altPressed) {
-		var targetCoords = this.getCoords(event);
-		var scaledCoords = this.scaledCoords(targetCoords, event);
-		
-		var x = scaledCoords[0];
-		var y = scaledCoords[1];
-		var zoomFactor = 1.1;
+Paint.prototype.wheel = function wheel (event) {
+	// Only zoom when scrolling over this paint instance's canvas, not over
+	// scrollable panels or controls layered on top of it.
+	if (!this.container || !event.target || !this.container.contains(event.target)) return;
+	if (!event.target.classList || !event.target.classList.contains("paint-canvas")) return;
+	if (!event.deltaY) return;
 
-		if (event.deltaY < 0){
-			//scrolling up
-			this.zoomToPoint(this.public.zoom * ( zoomFactor ), x, y);
-		} else
-		if (event.deltaY > 0){
-			//scrolling down
-			this.zoomToPoint(this.public.zoom * ( 1 / zoomFactor ), x, y);
-		}
-	}
+	event.preventDefault();
+
+	var targetCoords = this.getCoords(event);
+	var scaledCoords = this.scaledCoords(targetCoords, event);
+
+	var x = scaledCoords[0];
+	var y = scaledCoords[1];
+	var zoomFactor = event.deltaY < 0 ? 1.1 : 1 / 1.1;
+
+	this.zoomToPoint(this.public.zoom * zoomFactor, x, y);
 };
 
 // From, to: [x, y] in world coordinates
