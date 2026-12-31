@@ -1249,17 +1249,36 @@ Paint.prototype.goto = function goto (worldX, worldY) {
 	});
 };
 
+Paint.prototype.matchesLayerFilter = function matchesLayerFilter (layerFilter, layerId) {
+	if (layerFilter === undefined || layerFilter === null) return true;
+	if (typeof layerFilter === "object") return !!layerFilter[layerId];
+	return layerId === layerFilter;
+};
+
 Paint.prototype.finalizeAll = function finalizeAll (amountToKeep) {
 	this.clearSelection();
 	var keep = amountToKeep || 0;
 	var finalizeCount = this.publicdrawings.length - keep;
 	if (finalizeCount < 0) finalizeCount = 0;
 	var finalized = this.publicdrawings.slice(0, finalizeCount);
+	var touchedLayers = {};
+	var touchedLayerCount = 0;
+	for (var f = 0; f < finalized.length; f++) {
+		var finalizedState = this.getDrawingLayerState(finalized[f]);
+		if (finalizedState && !touchedLayers[finalizedState.id]) {
+			touchedLayers[finalizedState.id] = true;
+			touchedLayerCount++;
+		}
+	}
+	if (!touchedLayerCount) {
+		this.publicdrawings.splice(0, finalizeCount);
+		return;
+	}
 
 	// Undo temporary public eraser effects before merging finalized drawings into the base.
 	for (var k = 0; k < this.layerOrder.length; k++) {
 		var state = this.layerStates[this.layerOrder[k]];
-		if (state) this.restoreBaseSnapshots(state);
+		if (state && touchedLayers[state.id]) this.restoreBaseSnapshots(state);
 	}
 
 	this.drawDrawings("background", finalized);
@@ -1267,17 +1286,17 @@ Paint.prototype.finalizeAll = function finalizeAll (amountToKeep) {
 
 	for (var k = 0; k < this.layerOrder.length; k++) {
 		var state = this.layerStates[this.layerOrder[k]];
-		if (!state) continue;
+		if (!state || !touchedLayers[state.id]) continue;
 		this.refreshBaseSnapshots(state);
 		state.public.clearAll();
 	}
 
-	this.drawDrawings("public", this.publicdrawings);
+	this.drawDrawings("public", this.publicdrawings, touchedLayers);
 	for (var k = 0; k < this.layerOrder.length; k++) {
 		var state = this.layerStates[this.layerOrder[k]];
-		if (state) this.reapplyBackgroundDrawings(state);
+		if (state && touchedLayers[state.id]) this.reapplyBackgroundDrawings(state);
 	}
-	this.reapplyActiveEraserPreviews();
+	this.reapplyActiveEraserPreviews(touchedLayers);
 };
 
 Paint.prototype.createCanvas = function createCanvas (name) {
@@ -1557,6 +1576,7 @@ Paint.prototype.redrawPaths = function redrawPaths () {
 
 // Shedule for the frames to be redrawn in the next frame
 Paint.prototype.redrawFrames = function redrawFrames () {
+	if ((!this.frames || !this.frames.length) && !this._framesHaveBeenDrawn) return;
 	if (this.redrawFramesTimeout) return;
 	this.redrawFramesTimeout = requestAnimationFrame(this._redrawFrames.bind(this));
 };
@@ -1973,10 +1993,11 @@ Paint.prototype.updateEraserPreview = function updateEraserPreview (path) {
 	}
 };
 
-Paint.prototype.reapplyActiveEraserPreviews = function reapplyActiveEraserPreviews () {
+Paint.prototype.reapplyActiveEraserPreviews = function reapplyActiveEraserPreviews (layerFilter) {
 	for (var k = 0; k < this.eraserPreviews.length; k++) {
 		var state = this.eraserPreviews[k];
 		if (!this.isEraserPreviewActive(state)) continue;
+		if (!this.matchesLayerFilter(layerFilter, state.layerState && state.layerState.id)) continue;
 		this.resetEraserPreviewState(state);
 		if (state.path.points && state.path.points.length) this.applyEraserPreviewFull(state);
 	}
@@ -2636,19 +2657,23 @@ Paint.prototype.registerPatchCanvas = function registerPatchCanvas (dataUrl, can
 	this.patchImages[dataUrl] = { image: canvas, loaded: true, callbacks: [] };
 };
 
-Paint.prototype.redrawPublicDrawings = function redrawPublicDrawings () {
+Paint.prototype.redrawPublicDrawings = function redrawPublicDrawings (layerFilter) {
+	if (typeof layerFilter !== "object" && layerFilter !== undefined && layerFilter !== null &&
+	    !this.layerStates[layerFilter]) {
+		layerFilter = undefined;
+	}
 	for (var layerIndex = 0; layerIndex < this.layerOrder.length; layerIndex++) {
 		var state = this.layerStates[this.layerOrder[layerIndex]];
-		if (!state) continue;
+		if (!state || !this.matchesLayerFilter(layerFilter, state.id)) continue;
 		this.restoreBaseSnapshots(state);
 		state.public.clearAll();
 	}
-	this.drawDrawings("public", this.publicdrawings);
+	this.drawDrawings("public", this.publicdrawings, layerFilter);
 	for (var layerIndex = 0; layerIndex < this.layerOrder.length; layerIndex++) {
 		var state = this.layerStates[this.layerOrder[layerIndex]];
-		if (state) this.reapplyBackgroundDrawings(state);
+		if (state && this.matchesLayerFilter(layerFilter, state.id)) this.reapplyBackgroundDrawings(state);
 	}
-	this.reapplyActiveEraserPreviews();
+	this.reapplyActiveEraserPreviews(layerFilter);
 	this.redrawFrames();
 };
 
@@ -3854,7 +3879,7 @@ Paint.prototype.drawMoveDrawing = function drawMoveDrawing (context, drawing, ti
 		typeof drawing.cutWidth === "number" && typeof drawing.cutHeight === "number" &&
 		drawing.cutWidth > 0 && drawing.cutHeight > 0;
 	var image = drawing.image ? this.getPatchImage(drawing.image, function () {
-		this.redrawPublicDrawings();
+		this.redrawPublicDrawings(drawing.layer);
 	}.bind(this)) : null;
 
 	if (!cut && !image) return;
@@ -4180,7 +4205,7 @@ Paint.prototype.drawImageDrawing = function drawImageDrawing (context, drawing, 
 	    drawing.width <= 0 || drawing.height <= 0) return;
 
 	var image = this.getPatchImage(drawing.image, function () {
-		this.redrawPublicDrawings();
+		this.redrawPublicDrawings(drawing.layer);
 	}.bind(this));
 	if (!image) return;
 
@@ -4822,10 +4847,11 @@ Paint.prototype.removeUserPath = function removeUserPath (path, finalize, id) {
 
 // Put the drawings on the given layer ('background', 'public', 'local', 'effects')
 // This function forces a redraw after the drawings have been added
-Paint.prototype.drawDrawings = function drawDrawings (layer, drawings) {
+Paint.prototype.drawDrawings = function drawDrawings (layer, drawings, layerFilter) {
 	for (var dKey = 0; dKey < drawings.length; dKey++) {
 		var drawing = drawings[dKey];
 		var layerState = this.getDrawingLayerState(drawing);
+		if (!layerState || !this.matchesLayerFilter(layerFilter, layerState.id)) continue;
 		var target = layerState && layerState[layer];
 		if (!target) continue;
 		if (layer === "public" && this.isBackgroundFill(drawing)) continue;
