@@ -76,6 +76,8 @@
 	// The server still has to write them to image
 	// They could still be undone
 	this.publicdrawings = [];
+	this.publicDrawingsByLayer = {};
+	this.publicBackgroundOpsByLayer = {};
 	
 	this.altPressed = false;
 	this.disableDrawing = false;
@@ -1011,6 +1013,7 @@ Paint.prototype.setLayers = function setLayers (layers) {
 		}
 	}
 
+	this.rebuildPublicDrawingIndexes();
 	this.resize();
 };
 
@@ -1212,6 +1215,8 @@ Paint.prototype.clear = function clear () {
 	this.eraserPreviews = [];
 	this.localDrawings = [];
 	this.publicdrawings = [];
+	this.publicDrawingsByLayer = {};
+	this.publicBackgroundOpsByLayer = {};
 
 	this.redrawPaths();
 	this.goto(0, 0);
@@ -1255,6 +1260,61 @@ Paint.prototype.matchesLayerFilter = function matchesLayerFilter (layerFilter, l
 	return layerId === layerFilter;
 };
 
+Paint.prototype.resetPublicDrawingIndexes = function resetPublicDrawingIndexes () {
+	this.publicDrawingsByLayer = {};
+	this.publicBackgroundOpsByLayer = {};
+};
+
+Paint.prototype.indexPublicDrawing = function indexPublicDrawing (drawing) {
+	var layerState = this.getDrawingLayerState(drawing);
+	if (!layerState) return;
+	var layerId = layerState.id;
+	if (!this.publicDrawingsByLayer[layerId]) this.publicDrawingsByLayer[layerId] = [];
+	this.publicDrawingsByLayer[layerId].push(drawing);
+	if (this.isBackgroundOperation(drawing)) {
+		if (!this.publicBackgroundOpsByLayer[layerId]) this.publicBackgroundOpsByLayer[layerId] = [];
+		this.publicBackgroundOpsByLayer[layerId].push(drawing);
+	}
+};
+
+Paint.prototype.rebuildPublicDrawingIndexes = function rebuildPublicDrawingIndexes () {
+	this.resetPublicDrawingIndexes();
+	for (var k = 0; k < this.publicdrawings.length; k++) {
+		this.indexPublicDrawing(this.publicdrawings[k]);
+	}
+};
+
+Paint.prototype.drawIndexedPublicDrawings = function drawIndexedPublicDrawings (layerFilter) {
+	for (var layerIndex = 0; layerIndex < this.layerOrder.length; layerIndex++) {
+		var state = this.layerStates[this.layerOrder[layerIndex]];
+		if (!state || !this.matchesLayerFilter(layerFilter, state.id)) continue;
+		var target = state.public;
+		var drawings = this.publicDrawingsByLayer[state.id] || [];
+		for (var k = 0; k < drawings.length; k++) {
+			var drawing = drawings[k];
+			if (this.isBackgroundFill(drawing)) continue;
+			if (typeof this.drawFunctions[drawing.type] == "function")
+				this.drawFunctions[drawing.type].call(this, target.context, drawing, target);
+			else if (drawing.points)
+				this.drawFunctions.path.call(this, target.context, drawing, target);
+			else
+				console.error("Unkown drawing", drawing);
+		}
+		if (target && typeof target.redrawOnce === "function") target.redrawOnce();
+	}
+};
+
+Paint.prototype.reapplyIndexedBackgroundDrawings = function reapplyIndexedBackgroundDrawings (layerFilter) {
+	for (var layerIndex = 0; layerIndex < this.layerOrder.length; layerIndex++) {
+		var state = this.layerStates[this.layerOrder[layerIndex]];
+		if (!state || !this.matchesLayerFilter(layerFilter, state.id)) continue;
+		var operations = this.publicBackgroundOpsByLayer[state.id] || [];
+		for (var k = 0; k < operations.length; k++) {
+			this.applyBackgroundOperation(operations[k], state);
+		}
+	}
+};
+
 Paint.prototype.finalizeAll = function finalizeAll (amountToKeep) {
 	this.clearSelection();
 	var keep = amountToKeep || 0;
@@ -1272,6 +1332,7 @@ Paint.prototype.finalizeAll = function finalizeAll (amountToKeep) {
 	}
 	if (!touchedLayerCount) {
 		this.publicdrawings.splice(0, finalizeCount);
+		this.rebuildPublicDrawingIndexes();
 		return;
 	}
 
@@ -1283,6 +1344,7 @@ Paint.prototype.finalizeAll = function finalizeAll (amountToKeep) {
 
 	this.drawDrawings("background", finalized);
 	this.publicdrawings.splice(0, finalizeCount);
+	this.rebuildPublicDrawingIndexes();
 
 	for (var k = 0; k < this.layerOrder.length; k++) {
 		var state = this.layerStates[this.layerOrder[k]];
@@ -1291,11 +1353,8 @@ Paint.prototype.finalizeAll = function finalizeAll (amountToKeep) {
 		state.public.clearAll();
 	}
 
-	this.drawDrawings("public", this.publicdrawings, touchedLayers);
-	for (var k = 0; k < this.layerOrder.length; k++) {
-		var state = this.layerStates[this.layerOrder[k]];
-		if (state && touchedLayers[state.id]) this.reapplyBackgroundDrawings(state);
-	}
+	this.drawIndexedPublicDrawings(touchedLayers);
+	this.reapplyIndexedBackgroundDrawings(touchedLayers);
 	this.reapplyActiveEraserPreviews(touchedLayers);
 };
 
@@ -1609,20 +1668,145 @@ Paint.prototype.drawFrame = function drawFrame (frame, framesContext) {
 	framesContext.drawImage(frameCanvas, relativeX * this.public.zoom, relativeY * this.public.zoom, frameCanvas.width * this.public.zoom, frameCanvas.height * this.public.zoom);
 };
 
-Paint.prototype._redrawPaths = function _redrawPaths () {
-	this.pathContext.clearRect(0, 0, this.pathContext.canvas.width, this.pathContext.canvas.height);
-	delete this.redrawPathsTimeout;
+Paint.prototype.getPathRenderViewKey = function getPathRenderViewKey () {
+	var view = this.public;
+	if (!view || !this.pathCanvas) return "";
+	var hiddenKey = "";
+	for (var k = 0; k < this.layerOrder.length; k++) {
+		hiddenKey += this.hiddenLayers[this.layerOrder[k]] ? "1" : "0";
+	}
+	return [
+		view.leftTopX, view.leftTopY, view.zoom,
+		this.rotation, this.scale[0], this.scale[1],
+		this.pathCanvas.width, this.pathCanvas.height,
+		hiddenKey, this.layerOrder.join(",")
+	].join("|");
+};
 
+Paint.prototype.getPathRenderStyleKey = function getPathRenderStyleKey (path) {
+	var color = path.color;
+	var colorKey;
+	if (color && color.type === "gradient") {
+		colorKey = "gradient";
+	} else {
+		try {
+			colorKey = tinycolor(color).toRgbString();
+		} catch (e) {
+			colorKey = String(color);
+		}
+	}
+	var clipKey = path.clip ? JSON.stringify(path.clip) : "";
+	return [
+		this.resolveLayerId(path.layer),
+		path.size,
+		path.captype || "",
+		path.erase ? "1" : "0",
+		colorKey,
+		clipKey
+	].join("|");
+};
+
+Paint.prototype.collectRenderedPaths = function collectRenderedPaths () {
+	var entries = [];
+	var path;
 	for (var pathId in this.paths) {
-		if (!this.isLayerVisible(this.paths[pathId].layer)) continue;
-		// Eraser paths render their cutout directly on the target layer.
-		if (!this.paths[pathId].erase) this.drawPath(this.paths[pathId]);
+		path = this.paths[pathId];
+		if (!path || path.erase || !path.points || !path.points.length) continue;
+		if (!this.isLayerVisible(path.layer)) continue;
+		entries.push({
+			path: path,
+			styleKey: this.getPathRenderStyleKey(path),
+			pointsRef: path.points,
+			count: path.points.length
+		});
+	}
+	for (var k = 0; k < this.localUserPaths.length; k++) {
+		path = this.localUserPaths[k];
+		if (!path || path.erase || !path.points || !path.points.length) continue;
+		if (!this.isLayerVisible(path.layer)) continue;
+		entries.push({
+			path: path,
+			styleKey: this.getPathRenderStyleKey(path),
+			pointsRef: path.points,
+			count: path.points.length
+		});
+	}
+	return entries;
+};
+
+Paint.prototype.canAppendPathIncrementally = function canAppendPathIncrementally (path) {
+	if (!path || path.erase || !path.points || !path.points.length) return false;
+	if (path.color && path.color.type === "gradient") return false;
+	if (path.captype && path.captype !== "round") return false;
+	if (path.points[0].length > 2) return false;
+	try {
+		if (tinycolor(path.color).getAlpha() < 0.999) return false;
+	} catch (e) {
+		return false;
+	}
+	return true;
+};
+
+Paint.prototype._redrawPaths = function _redrawPaths () {
+	delete this.redrawPathsTimeout;
+	var viewKey = this.getPathRenderViewKey();
+	var entries = this.collectRenderedPaths();
+	var previousState = this._pathRenderState;
+	var incrementalIndex = -1;
+
+	if (previousState && previousState.viewKey === viewKey && previousState.entries.length === entries.length) {
+		var mismatch = false;
+		for (var i = 0; i < entries.length; i++) {
+			var entry = entries[i];
+			var previous = previousState.entries[i];
+			if (previous.path !== entry.path || previous.styleKey !== entry.styleKey) {
+				mismatch = true;
+				break;
+			}
+			if (entry.count < previous.count) {
+				mismatch = true;
+				break;
+			}
+			if (entry.count !== previous.count) {
+				if (entry.pointsRef !== previous.pointsRef || incrementalIndex !== -1) {
+					mismatch = true;
+					break;
+				}
+				incrementalIndex = i;
+			}
+		}
+
+		if (!mismatch && incrementalIndex === -1) return;
+
+		if (!mismatch && incrementalIndex === entries.length - 1) {
+			var changedEntry = entries[incrementalIndex];
+			var previousEntry = previousState.entries[incrementalIndex];
+			if (this.canAppendPathIncrementally(changedEntry.path)) {
+				var hasNewPressure = false;
+				for (var p = previousEntry.count; p < changedEntry.count; p++) {
+					if (changedEntry.path.points[p] && changedEntry.path.points[p].length > 2) {
+						hasNewPressure = true;
+						break;
+					}
+				}
+				if (!hasNewPressure) {
+					var startIndex = Math.max(0, previousEntry.count - 1);
+					var tempPath = {};
+					for (var key in changedEntry.path) tempPath[key] = changedEntry.path[key];
+					tempPath.points = changedEntry.path.points.slice(startIndex);
+					this.drawPath(tempPath);
+					this._pathRenderState = { viewKey: viewKey, entries: entries };
+					return;
+				}
+			}
+		}
 	}
 
-	for (var pathId = 0; pathId < this.localUserPaths.length; pathId++) {
-		if (!this.isLayerVisible(this.localUserPaths[pathId].layer)) continue;
-		if (!this.localUserPaths[pathId].erase) this.drawPath(this.localUserPaths[pathId]);
+	this.pathContext.clearRect(0, 0, this.pathContext.canvas.width, this.pathContext.canvas.height);
+	for (var entryIndex = 0; entryIndex < entries.length; entryIndex++) {
+		this.drawPath(entries[entryIndex].path);
 	}
+	this._pathRenderState = { viewKey: viewKey, entries: entries };
 };
 
 Paint.prototype.copyCanvas = function copyCanvas (canvas) {
@@ -2157,9 +2341,18 @@ Paint.prototype.applyFillBehindToBackgroundLayer = function applyFillBehindToBac
 		if (drawing.clip) paint.applyWorldClip(chunk, drawing.clip);
 		chunk.globalCompositeOperation = "destination-over";
 		chunk.fillStyle = colorString;
-		for (var i = 0; i < bucket.rects.length; i++) {
-			var r = bucket.rects[i];
-			chunk.fillRect(r[0], r[1], r[2], r[3]);
+		if (typeof Path2D === "function") {
+			var bucketPath = new Path2D();
+			for (var i = 0; i < bucket.rects.length; i++) {
+				var r = bucket.rects[i];
+				bucketPath.rect(r[0], r[1], r[2], r[3]);
+			}
+			chunk.fill(bucketPath);
+		} else {
+			for (var i = 0; i < bucket.rects.length; i++) {
+				var r = bucket.rects[i];
+				chunk.fillRect(r[0], r[1], r[2], r[3]);
+			}
 		}
 		chunk.restore();
 		chunk.hasBeenDrawnOn = true;
@@ -2194,6 +2387,13 @@ Paint.prototype.applyBackgroundOperation = function applyBackgroundOperation (dr
 
 Paint.prototype.reapplyBackgroundDrawings = function reapplyBackgroundDrawings (state) {
 	if (!state) return;
+	var operations = this.publicBackgroundOpsByLayer && this.publicBackgroundOpsByLayer[state.id];
+	if (operations) {
+		for (var k = 0; k < operations.length; k++) {
+			this.applyBackgroundOperation(operations[k], state);
+		}
+		return;
+	}
 	for (var k = 0; k < this.publicdrawings.length; k++) {
 		var drawing = this.publicdrawings[k];
 		if (!this.isBackgroundOperation(drawing)) continue;
@@ -2657,6 +2857,21 @@ Paint.prototype.registerPatchCanvas = function registerPatchCanvas (dataUrl, can
 	this.patchImages[dataUrl] = { image: canvas, loaded: true, callbacks: [] };
 };
 
+Paint.prototype.scheduleRedrawPublicDrawings = function scheduleRedrawPublicDrawings (layerFilter) {
+	this._pendingPublicRedrawFilters = this._pendingPublicRedrawFilters || {};
+	var key = (layerFilter === undefined || layerFilter === null) ? "*" : String(layerFilter);
+	this._pendingPublicRedrawFilters[key] = layerFilter;
+	if (this._publicRedrawFrame) return;
+	this._publicRedrawFrame = requestAnimationFrame(function () {
+		this._publicRedrawFrame = null;
+		var filters = this._pendingPublicRedrawFilters || {};
+		this._pendingPublicRedrawFilters = {};
+		for (var filterKey in filters) {
+			this.redrawPublicDrawings(filters[filterKey]);
+		}
+	}.bind(this));
+};
+
 Paint.prototype.redrawPublicDrawings = function redrawPublicDrawings (layerFilter) {
 	if (typeof layerFilter !== "object" && layerFilter !== undefined && layerFilter !== null &&
 	    !this.layerStates[layerFilter]) {
@@ -2668,11 +2883,8 @@ Paint.prototype.redrawPublicDrawings = function redrawPublicDrawings (layerFilte
 		this.restoreBaseSnapshots(state);
 		state.public.clearAll();
 	}
-	this.drawDrawings("public", this.publicdrawings, layerFilter);
-	for (var layerIndex = 0; layerIndex < this.layerOrder.length; layerIndex++) {
-		var state = this.layerStates[this.layerOrder[layerIndex]];
-		if (state && this.matchesLayerFilter(layerFilter, state.id)) this.reapplyBackgroundDrawings(state);
-	}
+	this.drawIndexedPublicDrawings(layerFilter);
+	this.reapplyIndexedBackgroundDrawings(layerFilter);
 	this.reapplyActiveEraserPreviews(layerFilter);
 	this.redrawFrames();
 };
@@ -3879,7 +4091,7 @@ Paint.prototype.drawMoveDrawing = function drawMoveDrawing (context, drawing, ti
 		typeof drawing.cutWidth === "number" && typeof drawing.cutHeight === "number" &&
 		drawing.cutWidth > 0 && drawing.cutHeight > 0;
 	var image = drawing.image ? this.getPatchImage(drawing.image, function () {
-		this.redrawPublicDrawings(drawing.layer);
+		this.scheduleRedrawPublicDrawings(drawing.layer);
 	}.bind(this)) : null;
 
 	if (!cut && !image) return;
@@ -4205,7 +4417,7 @@ Paint.prototype.drawImageDrawing = function drawImageDrawing (context, drawing, 
 	    drawing.width <= 0 || drawing.height <= 0) return;
 
 	var image = this.getPatchImage(drawing.image, function () {
-		this.redrawPublicDrawings(drawing.layer);
+		this.scheduleRedrawPublicDrawings(drawing.layer);
 	}.bind(this));
 	if (!image) return;
 
@@ -4562,6 +4774,7 @@ Paint.prototype.addPublicDrawings = function addPublicDrawings (drawings) {
 Paint.prototype.addPublicDrawing = function addPublicDrawing (drawing) {
 	drawing.layer = this.resolveLayerId(drawing.layer);
 	this.publicdrawings.push(drawing);
+	this.indexPublicDrawing(drawing);
 	var layerState = this.getDrawingLayerState(drawing);
 	if (drawing.erase) {
 		this.applyEraserPath(drawing, layerState);
@@ -4583,17 +4796,15 @@ Paint.prototype.undodrawings = function undodrawings (socketid, all) {
 		}
 	}
 
+	this.rebuildPublicDrawingIndexes();
 	for (var layerIndex = 0; layerIndex < this.layerOrder.length; layerIndex++) {
 		var state = this.layerStates[this.layerOrder[layerIndex]];
 		if (!state) continue;
 		this.restoreBaseSnapshots(state);
 		state.public.clearAll();
 	}
-	this.drawDrawings("public", this.publicdrawings);
-	for (var layerIndex = 0; layerIndex < this.layerOrder.length; layerIndex++) {
-		var state = this.layerStates[this.layerOrder[layerIndex]];
-		if (state) this.reapplyBackgroundDrawings(state);
-	}
+	this.drawIndexedPublicDrawings();
+	this.reapplyIndexedBackgroundDrawings();
 	this.reapplyActiveEraserPreviews();
 	this.redrawFrames();
 };
@@ -4694,6 +4905,7 @@ Paint.prototype.finalizePath = function finalizePath (id) {
 		this.drawPath(this.paths[id], layerState.public.context, layerState.public);
 	}
 	this.publicdrawings.push(this.paths[id]);
+	this.indexPublicDrawing(this.paths[id]);
 	this.removePath(id);
 };
 
@@ -4826,6 +5038,7 @@ Paint.prototype.removeUserPath = function removeUserPath (path, finalize, id) {
 			if (finalize) {
 				var layerState = this.getDrawingLayerState(path);
 				this.publicdrawings.push(path);
+				this.indexPublicDrawing(path);
 				if (path.erase) {
 					this.commitEraserPreview(path, layerState);
 				} else {
@@ -6691,6 +6904,7 @@ Paint.prototype.drawFunctions = {
 		var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
 		var drew = false;
 
+		var drawPath = typeof Path2D === "function" ? new Path2D() : null;
 		context.save();
 		if (drawing.clip) this.applyWorldClip(context, drawing.clip);
 		if (drawing.behind) context.globalCompositeOperation = "destination-over";
@@ -6701,13 +6915,15 @@ Paint.prototype.drawFunctions = {
 			var x = rect[0], y = rect[1], width = rect[2], height = rect[3];
 			if (typeof x !== "number" || typeof y !== "number" || typeof width !== "number" || typeof height !== "number") continue;
 			if (width <= 0 || height <= 0) continue;
-			context.fillRect(x, y, width, height);
+			if (drawPath) drawPath.rect(x, y, width, height);
+			else context.fillRect(x, y, width, height);
 			minX = Math.min(minX, x);
 			minY = Math.min(minY, y);
 			maxX = Math.max(maxX, x + width - 1);
 			maxY = Math.max(maxY, y + height - 1);
 			drew = true;
 		}
+		if (drew && drawPath) context.fill(drawPath);
 		context.restore();
 
 		if (drew && tiledCanvas) {
