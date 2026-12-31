@@ -1198,6 +1198,8 @@ Paint.prototype.clear = function clear () {
 	}
 	if (this.blendState) this.blendState.colorSnapshot = null;
 	delete this.blendState;
+	this.pickingSnapshot = null;
+	this.rightPickSnapshot = null;
 	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
 	for (var k = 0; k < this.layerOrder.length; k++) {
 		var state = this.layerStates[this.layerOrder[k]];
@@ -2419,32 +2421,28 @@ Paint.prototype.getFillColorKey = function getFillColorKey (color) {
 
 Paint.prototype.createLayerFillReader = function createLayerFillReader (layerState) {
 	var chunkSize = layerState.background.settings.chunkSize;
-	var rowCache = {};
-	var rowCacheSize = 0;
-	var MAX_CACHED_ROWS = 2048;
-	var emptyRow = { pixels: null };
+	var BAND_ROWS = Math.max(1, Math.min(32, chunkSize));
+	var MAX_CACHED_BANDS = 64;
+	var bandCache = {};
+	var bandCacheOrder = [];
 
-	function pack(r, g, b, a) {
-		return (((r & 255) << 24) | ((g & 255) << 16) | ((b & 255) << 8) | (a & 255)) >>> 0;
-	}
-
-	function getRow(cx, cy, ly) {
-		var key = cx + ":" + cy + ":" + ly;
-		var cached = rowCache[key];
+	function getBand(cx, cy, bandStart) {
+		var cached = bandCache[cx] && bandCache[cx][cy] && bandCache[cx][cy][bandStart];
 		if (cached) return cached;
 
 		var bgChunk = layerState.background.chunks[cx] && layerState.background.chunks[cx][cy];
 		var pubChunk = layerState.public.chunks[cx] && layerState.public.chunks[cx][cy];
 		var hasBg = bgChunk && bgChunk !== "empty";
 		var hasPub = pubChunk && pubChunk !== "empty";
-		if (!hasBg && !hasPub) return emptyRow;
+		if (!hasBg && !hasPub) return null;
 
-		var bgData = hasBg ? bgChunk.getImageData(0, ly, chunkSize, 1).data : null;
-		var pubData = hasPub ? pubChunk.getImageData(0, ly, chunkSize, 1).data : null;
-		var pixels = new Uint32Array(chunkSize);
+		var rows = Math.min(BAND_ROWS, chunkSize - bandStart);
+		var bgData = hasBg ? bgChunk.getImageData(0, bandStart, chunkSize, rows).data : null;
+		var pubData = hasPub ? pubChunk.getImageData(0, bandStart, chunkSize, rows).data : null;
+		var pixels = new Uint32Array(rows * chunkSize);
 
-		for (var k = 0; k < chunkSize; k++) {
-			var offset = k * 4;
+		for (var p = 0; p < pixels.length; p++) {
+			var offset = p * 4;
 			var br = bgData ? bgData[offset] : 0,
 			    bg = bgData ? bgData[offset + 1] : 0,
 			    bb = bgData ? bgData[offset + 2] : 0,
@@ -2455,43 +2453,49 @@ Paint.prototype.createLayerFillReader = function createLayerFillReader (layerSta
 			    sa = pubData ? pubData[offset + 3] : 0;
 
 			if (sa === 0) {
-				pixels[k] = pack(br, bg, bb, ba);
+				pixels[p] = (((br & 255) << 24) | ((bg & 255) << 16) | ((bb & 255) << 8) | (ba & 255)) >>> 0;
 			} else if (sa === 255) {
-				pixels[k] = pack(sr, sg, sb, 255);
+				pixels[p] = (((sr & 255) << 24) | ((sg & 255) << 16) | ((sb & 255) << 8) | 255) >>> 0;
 			} else if (ba === 0) {
-				pixels[k] = pack(sr, sg, sb, sa);
+				pixels[p] = (((sr & 255) << 24) | ((sg & 255) << 16) | ((sb & 255) << 8) | (sa & 255)) >>> 0;
 			} else {
 				var srcA = sa / 255;
 				var dstA = ba / 255;
 				var outA = srcA + dstA * (1 - srcA);
 				if (outA <= 0) {
-					pixels[k] = 0;
+					pixels[p] = 0;
 				} else {
 					var dstFactor = dstA * (1 - srcA);
 					var outR = Math.round((sr * srcA + br * dstFactor) / outA);
 					var outG = Math.round((sg * srcA + bg * dstFactor) / outA);
 					var outB = Math.round((sb * srcA + bb * dstFactor) / outA);
-					pixels[k] = pack(outR, outG, outB, Math.round(outA * 255));
+					pixels[p] = (((outR & 255) << 24) | ((outG & 255) << 16) | ((outB & 255) << 8) | (Math.round(outA * 255) & 255)) >>> 0;
 				}
 			}
 		}
 
-		var row = { pixels: pixels };
-		if (rowCacheSize >= MAX_CACHED_ROWS) {
-			rowCache = {};
-			rowCacheSize = 0;
+		var band = { pixels: pixels, rows: rows };
+		if (bandCacheOrder.length >= MAX_CACHED_BANDS) {
+			var oldest = bandCacheOrder.shift();
+			if (bandCache[oldest.cx] && bandCache[oldest.cx][oldest.cy]) {
+				delete bandCache[oldest.cx][oldest.cy][oldest.start];
+			}
 		}
-		rowCache[key] = row;
-		rowCacheSize++;
-		return row;
+		if (!bandCache[cx]) bandCache[cx] = {};
+		if (!bandCache[cx][cy]) bandCache[cx][cy] = {};
+		bandCache[cx][cy][bandStart] = band;
+		bandCacheOrder.push({ cx: cx, cy: cy, start: bandStart });
+		return band;
 	}
 
 	return function getPixel(x, y) {
 		var cx = Math.floor(x / chunkSize);
 		var cy = Math.floor(y / chunkSize);
-		var row = getRow(cx, cy, y - cy * chunkSize);
-		if (!row.pixels) return 0;
-		return row.pixels[x - cx * chunkSize];
+		var ly = y - cy * chunkSize;
+		var bandStart = Math.floor(ly / BAND_ROWS) * BAND_ROWS;
+		var band = getBand(cx, cy, bandStart);
+		if (!band) return 0;
+		return band.pixels[(ly - bandStart) * chunkSize + (x - cx * chunkSize)];
 	};
 };
 
@@ -5106,9 +5110,11 @@ Paint.prototype.drawDrawing = function drawDrawing (layer, drawing) {
 	target.redrawOnce();
 };
 
-Paint.prototype.pickColorFromEvent = function pickColorFromEvent (event) {
+Paint.prototype.pickColorFromEvent = function pickColorFromEvent (event, snapshot) {
 	var targetCoords = this.getCoords(event);
-	this.setColor(this.getColorAt(targetCoords).setAlpha(this.current_color.getAlpha()));
+	var color = snapshot ? this.getColorFromSnapshot(snapshot, targetCoords) : null;
+	if (!color) color = this.getColorAt(targetCoords);
+	this.setColor(color.setAlpha(this.current_color.getAlpha()));
 };
 
 // User interaction on the canvas
@@ -5166,16 +5172,20 @@ Paint.prototype.exectool = function exectool (event) {
 		var curveInProgress = this.current_tool === "curve" && this.curvePoints && this.curvePoints.length;
 		if (!curveInProgress && event.type === "mousedown" && event.button === 2 && !event.altKey) {
 			this.rightPicking = true;
-			this.pickColorFromEvent(event);
+			this.rightPickSnapshot = this.captureColorSnapshot();
+			this.pickColorFromEvent(event, this.rightPickSnapshot);
 			return;
 		}
 		if (this.rightPicking && (event.type === "mousemove" || event.type === "mouseleave" || (event.type === "mouseup" && event.button === 2))) {
-			if (event.type === "mousemove") this.pickColorFromEvent(event);
+			if (event.type === "mousemove") this.pickColorFromEvent(event, this.rightPickSnapshot);
 			if (event.type === "mouseleave") {
 				this.leftClick = false;
 				this.rightClick = false;
 			}
-			if (event.type !== "mousemove") delete this.rightPicking;
+			if (event.type !== "mousemove") {
+				delete this.rightPicking;
+				this.rightPickSnapshot = null;
+			}
 			return;
 		}
 	}
@@ -5249,6 +5259,9 @@ Paint.prototype.changeTool = function changeTool (tool) {
 	var previousTool = this.current_tool;
 	if (this.disableDrawing && this.isDrawingTool(tool)) tool = "grab";
 	this.exectool("remove");
+	delete this.rightPicking;
+	this.rightPickSnapshot = null;
+	this.pickingSnapshot = null;
 	this.current_tool = tool;
 	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
 
@@ -5941,9 +5954,9 @@ Paint.prototype.drawBlendDab = function drawBlendDab (context, x, y, radius, col
 	}
 };
 
-// Snapshot the visible layers once per smudge stroke. Reading the composited
-// pixels back from the GPU for every dab is prohibitively slow.
-Paint.prototype.captureBlendSnapshot = function captureBlendSnapshot () {
+// Snapshot the visible layers once per stroke/pick. Reading the composited
+// pixels back from the GPU for every sample is prohibitively slow.
+Paint.prototype.captureColorSnapshot = function captureColorSnapshot () {
 	if (!this.effectsCanvas || !this.effectsCanvas.width || !this.effectsCanvas.height) return null;
 	try {
 		if (!this.blendSnapshotCanvas) {
@@ -5980,6 +5993,10 @@ Paint.prototype.captureBlendSnapshot = function captureBlendSnapshot () {
 	}
 };
 
+Paint.prototype.captureBlendSnapshot = function captureBlendSnapshot () {
+	return this.captureColorSnapshot();
+};
+
 Paint.prototype.sampleBlendSnapshot = function sampleBlendSnapshot (snapshot, point) {
 	if (!snapshot || !snapshot.data) return null;
 	var x = Math.floor(point[0]);
@@ -5996,6 +6013,12 @@ Paint.prototype.sampleBlendSnapshot = function sampleBlendSnapshot (snapshot, po
 		hex: "#" + ("000000" + rgb.toString(16)).slice(-6),
 		alpha: alpha
 	};
+};
+
+Paint.prototype.getColorFromSnapshot = function getColorFromSnapshot (snapshot, point) {
+	var sample = this.sampleBlendSnapshot(snapshot, point);
+	if (!sample) return null;
+	return tinycolor(sample.hex || "#000000").setAlpha(sample.alpha);
 };
 
 Paint.prototype.addBlendDab = function addBlendDab (state, targetPoint, scaledPoint, radius) {
@@ -6647,6 +6670,7 @@ Paint.prototype.tools = {
 	picker: function picker (paint, event) {
 		if (event == "remove") {
 			delete paint.picking;
+			paint.pickingSnapshot = null;
 			paint.effectsCanvas.style.cursor = "";
 			return;
 		}
@@ -6655,19 +6679,26 @@ Paint.prototype.tools = {
 
 		if ((event.type == "mousedown" || event.type == "touchstart") && !paint.picking && !paint.rightClick) {
 			paint.picking = true;
-			paint.setColor(paint.getColorAt(targetCoords).setAlpha(paint.current_color.getAlpha()));
+			paint.pickingSnapshot = paint.captureColorSnapshot();
+			var initialColor = paint.pickingSnapshot && paint.getColorFromSnapshot(paint.pickingSnapshot, targetCoords);
+			if (!initialColor) initialColor = paint.getColorAt(targetCoords);
+			paint.setColor(initialColor.setAlpha(paint.current_color.getAlpha()));
 			paint.effectsCanvas.style.cursor = "crosshair";
 		}
 
 		if (event.type == "mouseup" || event.type == "touchend") {
 			delete paint.picking;
+			paint.pickingSnapshot = null;
 			paint.effectsCanvas.style.cursor = "";
 			this.change_size(paint,"remove");
 		}
 
 		if (event.type == "mousemove" || event.type == "touchmove") {
-			if (paint.picking)
-				paint.setColor(paint.getColorAt(targetCoords).setAlpha(paint.current_color.getAlpha()));
+			if (paint.picking) {
+				var color = paint.pickingSnapshot && paint.getColorFromSnapshot(paint.pickingSnapshot, targetCoords);
+				if (!color) color = paint.getColorAt(targetCoords);
+				paint.setColor(color.setAlpha(paint.current_color.getAlpha()));
+			}
 		}
 	},
 	block: function block (paint, event) {
