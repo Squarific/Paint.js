@@ -2419,8 +2419,90 @@ Paint.prototype.getFillColorKey = function getFillColorKey (color) {
 	return (((rgb.r & 255) << 24) | ((rgb.g & 255) << 16) | ((rgb.b & 255) << 8) | (Math.round(alpha * 255) & 255)) >>> 0;
 };
 
-Paint.prototype.createLayerFillReader = function createLayerFillReader (layerState) {
+Paint.prototype.createLayerFillReader = function createLayerFillReader (layerState, bounds) {
 	var chunkSize = layerState.background.settings.chunkSize;
+
+	function packPixel(bgData, pubData, offset) {
+		var br = bgData ? bgData[offset] : 0,
+		    bg = bgData ? bgData[offset + 1] : 0,
+		    bb = bgData ? bgData[offset + 2] : 0,
+		    ba = bgData ? bgData[offset + 3] : 0;
+		var sr = pubData ? pubData[offset] : 0,
+		    sg = pubData ? pubData[offset + 1] : 0,
+		    sb = pubData ? pubData[offset + 2] : 0,
+		    sa = pubData ? pubData[offset + 3] : 0;
+
+		if (sa === 0) {
+			return (((br & 255) << 24) | ((bg & 255) << 16) | ((bb & 255) << 8) | (ba & 255)) >>> 0;
+		}
+		if (sa === 255) {
+			return (((sr & 255) << 24) | ((sg & 255) << 16) | ((sb & 255) << 8) | 255) >>> 0;
+		}
+		if (ba === 0) {
+			return (((sr & 255) << 24) | ((sg & 255) << 16) | ((sb & 255) << 8) | (sa & 255)) >>> 0;
+		}
+		var srcA = sa / 255;
+		var dstA = ba / 255;
+		var outA = srcA + dstA * (1 - srcA);
+		if (outA <= 0) return 0;
+		var dstFactor = dstA * (1 - srcA);
+		var outR = Math.round((sr * srcA + br * dstFactor) / outA);
+		var outG = Math.round((sg * srcA + bg * dstFactor) / outA);
+		var outB = Math.round((sb * srcA + bb * dstFactor) / outA);
+		return (((outR & 255) << 24) | ((outG & 255) << 16) | ((outB & 255) << 8) | (Math.round(outA * 255) & 255)) >>> 0;
+	}
+
+	if (bounds && typeof bounds.minX === "number" && typeof bounds.minY === "number" &&
+	    typeof bounds.maxX === "number" && typeof bounds.maxY === "number") {
+		var rectMinX = Math.floor(bounds.minX);
+		var rectMinY = Math.floor(bounds.minY);
+		var rectMaxX = Math.floor(bounds.maxX);
+		var rectMaxY = Math.floor(bounds.maxY);
+		var rectWidth = Math.max(0, rectMaxX - rectMinX + 1);
+		var rectHeight = Math.max(0, rectMaxY - rectMinY + 1);
+		var rectPixels = new Uint32Array(rectWidth * rectHeight);
+
+		if (rectWidth > 0 && rectHeight > 0) {
+			var startCX = Math.floor(rectMinX / chunkSize);
+			var endCX = Math.floor(rectMaxX / chunkSize);
+			var startCY = Math.floor(rectMinY / chunkSize);
+			var endCY = Math.floor(rectMaxY / chunkSize);
+			for (var cx = startCX; cx <= endCX; cx++) {
+				for (var cy = startCY; cy <= endCY; cy++) {
+					var chunk = layerState.background.chunks[cx] && layerState.background.chunks[cx][cy];
+					var pubChunk = layerState.public.chunks[cx] && layerState.public.chunks[cx][cy];
+					var hasBg = chunk && chunk !== "empty";
+					var hasPub = pubChunk && pubChunk !== "empty";
+					if (!hasBg && !hasPub) continue;
+
+					var worldX0 = Math.max(rectMinX, cx * chunkSize);
+					var worldX1 = Math.min(rectMaxX, cx * chunkSize + chunkSize - 1);
+					var worldY0 = Math.max(rectMinY, cy * chunkSize);
+					var worldY1 = Math.min(rectMaxY, cy * chunkSize + chunkSize - 1);
+					var localX = worldX0 - cx * chunkSize;
+					var localY = worldY0 - cy * chunkSize;
+					var partWidth = worldX1 - worldX0 + 1;
+					var partHeight = worldY1 - worldY0 + 1;
+
+					var bgData = hasBg ? chunk.getImageData(localX, localY, partWidth, partHeight).data : null;
+					var pubData = hasPub ? pubChunk.getImageData(localX, localY, partWidth, partHeight).data : null;
+					for (var row = 0; row < partHeight; row++) {
+						var srcOffset = row * partWidth * 4;
+						var dstOffset = (worldY0 + row - rectMinY) * rectWidth + (worldX0 - rectMinX);
+						for (var col = 0; col < partWidth; col++) {
+							rectPixels[dstOffset + col] = packPixel(bgData, pubData, srcOffset + col * 4);
+						}
+					}
+				}
+			}
+		}
+
+		return function getPixelInRect(x, y) {
+			if (x < rectMinX || x > rectMaxX || y < rectMinY || y > rectMaxY) return 0;
+			return rectPixels[(y - rectMinY) * rectWidth + (x - rectMinX)];
+		};
+	}
+
 	var BAND_ROWS = Math.max(1, Math.min(32, chunkSize));
 	var MAX_CACHED_BANDS = 64;
 	var bandCache = {};
@@ -2442,36 +2524,7 @@ Paint.prototype.createLayerFillReader = function createLayerFillReader (layerSta
 		var pixels = new Uint32Array(rows * chunkSize);
 
 		for (var p = 0; p < pixels.length; p++) {
-			var offset = p * 4;
-			var br = bgData ? bgData[offset] : 0,
-			    bg = bgData ? bgData[offset + 1] : 0,
-			    bb = bgData ? bgData[offset + 2] : 0,
-			    ba = bgData ? bgData[offset + 3] : 0;
-			var sr = pubData ? pubData[offset] : 0,
-			    sg = pubData ? pubData[offset + 1] : 0,
-			    sb = pubData ? pubData[offset + 2] : 0,
-			    sa = pubData ? pubData[offset + 3] : 0;
-
-			if (sa === 0) {
-				pixels[p] = (((br & 255) << 24) | ((bg & 255) << 16) | ((bb & 255) << 8) | (ba & 255)) >>> 0;
-			} else if (sa === 255) {
-				pixels[p] = (((sr & 255) << 24) | ((sg & 255) << 16) | ((sb & 255) << 8) | 255) >>> 0;
-			} else if (ba === 0) {
-				pixels[p] = (((sr & 255) << 24) | ((sg & 255) << 16) | ((sb & 255) << 8) | (sa & 255)) >>> 0;
-			} else {
-				var srcA = sa / 255;
-				var dstA = ba / 255;
-				var outA = srcA + dstA * (1 - srcA);
-				if (outA <= 0) {
-					pixels[p] = 0;
-				} else {
-					var dstFactor = dstA * (1 - srcA);
-					var outR = Math.round((sr * srcA + br * dstFactor) / outA);
-					var outG = Math.round((sg * srcA + bg * dstFactor) / outA);
-					var outB = Math.round((sb * srcA + bb * dstFactor) / outA);
-					pixels[p] = (((outR & 255) << 24) | ((outG & 255) << 16) | ((outB & 255) << 8) | (Math.round(outA * 255) & 255)) >>> 0;
-				}
-			}
+			pixels[p] = packPixel(bgData, pubData, p * 4);
 		}
 
 		var band = { pixels: pixels, rows: rows };
@@ -2548,8 +2601,6 @@ Paint.prototype.buildFillRects = function buildFillRects (runsByRow, maxRects) {
 Paint.prototype.computeLimitedFill = function computeLimitedFill (layerState, startX, startY, clip) {
 	var maxPixels = this.FILL_MAX_PIXELS;
 	var maxRects = this.FILL_MAX_RECTS;
-	var getPixel = this.createLayerFillReader(layerState);
-	var targetColor = getPixel(startX, startY);
 
 	var side = Math.ceil(Math.sqrt(maxPixels));
 	if (side * side < maxPixels) side++;
@@ -2566,6 +2617,14 @@ Paint.prototype.computeLimitedFill = function computeLimitedFill (layerState, st
 	var width = maxX - minX + 1;
 	var height = maxY - minY + 1;
 	if (width <= 0 || height <= 0) return { error: "The fill point is outside the selection." };
+
+	var getPixel = this.createLayerFillReader(layerState, {
+		minX: minX,
+		minY: minY,
+		maxX: maxX,
+		maxY: maxY
+	});
+	var targetColor = getPixel(startX, startY);
 
 	var visited = new Uint8Array(width * height);
 	var queue = new Int32Array(maxPixels);
