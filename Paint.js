@@ -1196,6 +1196,7 @@ Paint.prototype.clear = function clear () {
 		clearInterval(this.sprayState.timer);
 		delete this.sprayState;
 	}
+	if (this.blendState) this.blendState.colorSnapshot = null;
 	delete this.blendState;
 	this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
 	for (var k = 0; k < this.layerOrder.length; k++) {
@@ -5750,7 +5751,7 @@ Paint.prototype.rgbToHex = function rgbToHex (r, g, b) {
 	return "#" + ("000000" + hex).slice(-6);
 };
 
-Paint.prototype.tempPixelCtx = document.createElement("canvas").getContext("2d");
+Paint.prototype.tempPixelCtx = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
 
 Paint.prototype.getCurveWorldPoint = function getCurveWorldPoint (scaledCoords) {
 	return [
@@ -5898,33 +5899,121 @@ Paint.prototype.finishCurveTool = function finishCurveTool () {
 	return true;
 };
 
+var BLEND_DAB_LAYERS = [
+	[1, 0.12],
+	[0.68, 0.22],
+	[0.4, 0.36]
+];
+
+function parseBlendRgb (color) {
+	if (typeof color === "string") {
+		var value = color.trim();
+		if (/^#[0-9a-f]{6}$/i.test(value)) {
+			return {
+				r: parseInt(value.slice(1, 3), 16),
+				g: parseInt(value.slice(3, 5), 16),
+				b: parseInt(value.slice(5, 7), 16)
+			};
+		}
+		if (/^#[0-9a-f]{3}$/i.test(value)) {
+			return {
+				r: parseInt(value[1] + value[1], 16),
+				g: parseInt(value[2] + value[2], 16),
+				b: parseInt(value[3] + value[3], 16)
+			};
+		}
+	}
+	return tinycolor(color).toRgb();
+}
+
 // Soft, deterministic dab used by the blend (smudge) tool
 Paint.prototype.drawBlendDab = function drawBlendDab (context, x, y, radius, color, alpha) {
-	var rgb = tinycolor(color).toRgb();
+	var rgb = parseBlendRgb(color);
 	alpha = Number(alpha);
 	if (!isFinite(alpha)) alpha = 1;
 	alpha = Math.max(0, Math.min(1, alpha));
 
-	var layers = [
-		[1, 0.12],
-		[0.68, 0.22],
-		[0.4, 0.36]
-	];
-	for (var k = 0; k < layers.length; k++) {
+	for (var k = 0; k < BLEND_DAB_LAYERS.length; k++) {
 		context.beginPath();
-		context.arc(x, y, radius * layers[k][0], 0, 2 * Math.PI, false);
-		context.fillStyle = "rgba(" + rgb.r + "," + rgb.g + "," + rgb.b + "," + (alpha * layers[k][1]) + ")";
+		context.arc(x, y, radius * BLEND_DAB_LAYERS[k][0], 0, 2 * Math.PI, false);
+		context.fillStyle = "rgba(" + rgb.r + "," + rgb.g + "," + rgb.b + "," + (alpha * BLEND_DAB_LAYERS[k][1]) + ")";
 		context.fill();
 	}
+};
+
+// Snapshot the visible layers once per smudge stroke. Reading the composited
+// pixels back from the GPU for every dab is prohibitively slow.
+Paint.prototype.captureBlendSnapshot = function captureBlendSnapshot () {
+	if (!this.effectsCanvas || !this.effectsCanvas.width || !this.effectsCanvas.height) return null;
+	try {
+		if (!this.blendSnapshotCanvas) {
+			this.blendSnapshotCanvas = document.createElement("canvas");
+			this.blendSnapshotCtx = this.blendSnapshotCanvas.getContext("2d", { willReadFrequently: true });
+		}
+		var canvas = this.blendSnapshotCanvas;
+		var context = this.blendSnapshotCtx;
+		if (!canvas || !context) return null;
+		var width = this.effectsCanvas.width;
+		var height = this.effectsCanvas.height;
+		if (canvas.width !== width) canvas.width = width;
+		if (canvas.height !== height) canvas.height = height;
+		context.setTransform(1, 0, 0, 1, 0, 0);
+		context.globalAlpha = 1;
+		context.globalCompositeOperation = "source-over";
+		context.clearRect(0, 0, width, height);
+		for (var k = 0; k < this.layerOrder.length; k++) {
+			var layerId = this.layerOrder[k];
+			if (this.hiddenLayers[layerId]) continue;
+			var state = this.layerStates[layerId];
+			if (!state) continue;
+			context.drawImage(state.background.canvas, 0, 0);
+			context.drawImage(state.public.canvas, 0, 0);
+			context.drawImage(state.local.canvas, 0, 0);
+		}
+		return {
+			width: width,
+			height: height,
+			data: context.getImageData(0, 0, width, height).data
+		};
+	} catch (e) {
+		return null;
+	}
+};
+
+Paint.prototype.sampleBlendSnapshot = function sampleBlendSnapshot (snapshot, point) {
+	if (!snapshot || !snapshot.data) return null;
+	var x = Math.floor(point[0]);
+	var y = Math.floor(point[1]);
+	if (!isFinite(x) || !isFinite(y) || x < 0 || y < 0 || x >= snapshot.width || y >= snapshot.height) {
+		return { hex: null, alpha: 0 };
+	}
+	var offset = (y * snapshot.width + x) * 4;
+	var data = snapshot.data;
+	var alpha = data[offset + 3] / 255;
+	if (alpha <= 0) return { hex: null, alpha: alpha };
+	var rgb = (data[offset] << 16) | (data[offset + 1] << 8) | data[offset + 2];
+	return {
+		hex: "#" + ("000000" + rgb.toString(16)).slice(-6),
+		alpha: alpha
+	};
 };
 
 Paint.prototype.addBlendDab = function addBlendDab (state, targetPoint, scaledPoint, radius) {
 	if (!state || state.dabs.length >= (this.BLEND_MAX_DABS || 500)) return;
 
-	var sampled = this.getColorAt(targetPoint);
-	var alpha = sampled.getAlpha();
-	var hex = sampled.toHexString();
-	if (isFinite(alpha) && alpha >= 0.05) {
+	var sample;
+	if (state.colorSnapshot) {
+		sample = this.sampleBlendSnapshot(state.colorSnapshot, targetPoint);
+	} else {
+		var sampled = this.getColorAt(targetPoint);
+		sample = {
+			hex: sampled.toHexString(),
+			alpha: sampled.getAlpha()
+		};
+	}
+	var alpha = sample ? sample.alpha : 0;
+	var hex = sample ? sample.hex : null;
+	if (isFinite(alpha) && alpha >= 0.05 && hex) {
 		state.lastColor = hex;
 		state.lastAlpha = alpha;
 	} else if (state.lastColor) {
@@ -5991,6 +6080,7 @@ Paint.prototype.drawSprayPreview = function drawSprayPreview (x, y, radius, colo
 Paint.prototype.tools = {
 	blend: function blend (paint, event) {
 		if (event == "remove") {
+			if (paint.blendState) paint.blendState.colorSnapshot = null;
 			delete paint.blendState;
 			paint.effectsCanvasCtx.clearRect(0, 0, paint.effectsCanvas.width, paint.effectsCanvas.height);
 			paint.effectsCanvas.style.cursor = "";
@@ -6014,7 +6104,8 @@ Paint.prototype.tools = {
 				size: paint.current_size,
 				radius: radius,
 				lastTarget: [targetCoords[0], targetCoords[1]],
-				lastScaled: [scaledCoords[0], scaledCoords[1]]
+				lastScaled: [scaledCoords[0], scaledCoords[1]],
+				colorSnapshot: paint.captureBlendSnapshot()
 			};
 			paint.blendState = state;
 			paint.addBlendDab(state, targetCoords, scaledCoords, radius);
@@ -6049,6 +6140,7 @@ Paint.prototype.tools = {
 		}
 
 		if (event.type == "mouseup" || event.type == "touchend" || event.type == "mouseleave") {
+			state.colorSnapshot = null;
 			paint.effectsCanvasCtx.clearRect(0, 0, paint.effectsCanvas.width, paint.effectsCanvas.height);
 			delete paint.blendState;
 			if (state.dabs.length) {
