@@ -5169,11 +5169,11 @@ Paint.prototype.drawDrawing = function drawDrawing (layer, drawing) {
 	target.redrawOnce();
 };
 
-Paint.prototype.pickColorFromEvent = function pickColorFromEvent (event, snapshot) {
+Paint.prototype.pickColorFromEvent = function pickColorFromEvent (event, snapshot, deferSpectrum) {
 	var targetCoords = this.getCoords(event);
 	var color = snapshot ? this.getColorFromSnapshot(snapshot, targetCoords) : null;
 	if (!color) color = this.getColorAt(targetCoords);
-	this.setColor(color.setAlpha(this.current_color.getAlpha()));
+	this.setColor(color.setAlpha(this.current_color.getAlpha()), deferSpectrum);
 };
 
 // User interaction on the canvas
@@ -5231,12 +5231,15 @@ Paint.prototype.exectool = function exectool (event) {
 		var curveInProgress = this.current_tool === "curve" && this.curvePoints && this.curvePoints.length;
 		if (!curveInProgress && event.type === "mousedown" && event.button === 2 && !event.altKey) {
 			this.rightPicking = true;
-			this.rightPickSnapshot = this.captureColorSnapshot();
-			this.pickColorFromEvent(event, this.rightPickSnapshot);
+			this.rightPickSnapshot = null;
+			this.pickColorFromEvent(event);
 			return;
 		}
 		if (this.rightPicking && (event.type === "mousemove" || event.type === "mouseleave" || (event.type === "mouseup" && event.button === 2))) {
-			if (event.type === "mousemove") this.pickColorFromEvent(event, this.rightPickSnapshot);
+			if (event.type === "mousemove") {
+				if (!this.rightPickSnapshot) this.rightPickSnapshot = this.captureColorSnapshot();
+				this.pickColorFromEvent(event, this.rightPickSnapshot, true);
+			}
 			if (event.type === "mouseleave") {
 				this.leftClick = false;
 				this.rightClick = false;
@@ -5424,9 +5427,27 @@ Paint.prototype.changeToolSize = function changeToolSize (size, setinput) {
 	this.dispatchEvent({ type: "cursorstatechange" });
 };
 
-Paint.prototype.setColor = function setColor (color) {
+Paint.prototype.scheduleSpectrumColorUpdate = function scheduleSpectrumColorUpdate () {
+	if (this._spectrumUpdateFrame) return;
+	var self = this;
+	this._spectrumUpdateFrame = requestAnimationFrame(function () {
+		self._spectrumUpdateFrame = null;
+		if (!self.controls || !self.controls.byName || !self.controls.byName["tool-color"]) return;
+		$(self.controls.byName["tool-color"].input).spectrum("set", self.current_color);
+	});
+};
+
+Paint.prototype.setColor = function setColor (color, deferSpectrum) {
 	if (this.brushing) return;
 	this._changeColor(color);
+	if (deferSpectrum) {
+		this.scheduleSpectrumColorUpdate();
+		return;
+	}
+	if (this._spectrumUpdateFrame) {
+		cancelAnimationFrame(this._spectrumUpdateFrame);
+		this._spectrumUpdateFrame = null;
+	}
 	$(this.controls.byName["tool-color"].input).spectrum("set", this.current_color);
 };
 
@@ -6738,10 +6759,8 @@ Paint.prototype.tools = {
 
 		if ((event.type == "mousedown" || event.type == "touchstart") && !paint.picking && !paint.rightClick) {
 			paint.picking = true;
-			paint.pickingSnapshot = paint.captureColorSnapshot();
-			var initialColor = paint.pickingSnapshot && paint.getColorFromSnapshot(paint.pickingSnapshot, targetCoords);
-			if (!initialColor) initialColor = paint.getColorAt(targetCoords);
-			paint.setColor(initialColor.setAlpha(paint.current_color.getAlpha()));
+			paint.pickingSnapshot = null;
+			paint.setColor(paint.getColorAt(targetCoords).setAlpha(paint.current_color.getAlpha()));
 			paint.effectsCanvas.style.cursor = "crosshair";
 		}
 
@@ -6754,9 +6773,10 @@ Paint.prototype.tools = {
 
 		if (event.type == "mousemove" || event.type == "touchmove") {
 			if (paint.picking) {
+				if (!paint.pickingSnapshot) paint.pickingSnapshot = paint.captureColorSnapshot();
 				var color = paint.pickingSnapshot && paint.getColorFromSnapshot(paint.pickingSnapshot, targetCoords);
 				if (!color) color = paint.getColorAt(targetCoords);
-				paint.setColor(color.setAlpha(paint.current_color.getAlpha()));
+				paint.setColor(color.setAlpha(paint.current_color.getAlpha()), true);
 			}
 		}
 	},
