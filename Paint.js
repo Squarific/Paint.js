@@ -6063,12 +6063,23 @@ Paint.prototype.captureColorSnapshot = function captureColorSnapshot () {
 			context.drawImage(state.public.canvas, 0, 0);
 			context.drawImage(state.local.canvas, 0, 0);
 		}
+		var data = context.getImageData(0, 0, width, height).data;
+		// The ImageData owns its pixel copy; release the offscreen canvas backing
+		// store so idle editors do not keep a full-viewport buffer allocated.
+		canvas.width = 0;
+		canvas.height = 0;
 		return {
 			width: width,
 			height: height,
-			data: context.getImageData(0, 0, width, height).data
+			data: data
 		};
 	} catch (e) {
+		try {
+			if (this.blendSnapshotCanvas) {
+				this.blendSnapshotCanvas.width = 0;
+				this.blendSnapshotCanvas.height = 0;
+			}
+		} catch (releaseError) { }
 		return null;
 	}
 };
@@ -6764,7 +6775,7 @@ Paint.prototype.tools = {
 			paint.effectsCanvas.style.cursor = "crosshair";
 		}
 
-		if (event.type == "mouseup" || event.type == "touchend") {
+		if (event.type == "mouseup" || event.type == "touchend" || event.type == "mouseleave" || event.type == "touchcancel") {
 			delete paint.picking;
 			paint.pickingSnapshot = null;
 			paint.effectsCanvas.style.cursor = "";
