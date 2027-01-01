@@ -31,6 +31,7 @@
 	this.hiddenLayers = {}; // layer id -> true when hidden for this user
 	this.loadingImage = null;
 	this.chunkLoadingPaused = false;
+	this.overviewLevel = 0;
 	this.stampImages = this.createStampImages();
 	this.requestUserChunk = null;
 	this.initialLayerDefinitions = [
@@ -133,6 +134,8 @@ Paint.prototype.MAX_ZOOM = 10;
 Paint.prototype.DEEP_ZOOM_THRESHOLD = 0.1;
 Paint.prototype.MIN_DRAW_ZOOM = 0.1;
 Paint.prototype.MAX_VISIBLE_CHUNKS_TO_LOAD = 1200;
+Paint.prototype.OVERVIEW_BASE_ZOOM = 0.25;
+Paint.prototype.MAX_OVERVIEW_LEVEL = 8;
 Paint.prototype.MIN_PATH_WIDTH = 1.001;
 Paint.prototype.FILL_MAX_PIXELS = 500000;
 Paint.prototype.FILL_WARNING_THRESHOLD = 50000;
@@ -1678,6 +1681,7 @@ Paint.prototype.setLayerVisible = function setLayerVisible (layerId, visible) {
 	this.redrawPaths();
 	if (this.current_tool === "select") this.refreshSelectionOverlay();
 	if (this.selection) this.dispatchSelectionChange();
+	this.dispatchEvent({ type: "layerchange" });
 };
 
 Paint.prototype.showAllLayers = function showAllLayers () {
@@ -1690,6 +1694,7 @@ Paint.prototype.showAllLayers = function showAllLayers () {
 	this.redrawPaths();
 	if (this.current_tool === "select") this.refreshSelectionOverlay();
 	if (this.selection) this.dispatchSelectionChange();
+	this.dispatchEvent({ type: "layerchange" });
 };
 
 Paint.prototype.setLayers = function setLayers (layers) {
@@ -1807,6 +1812,7 @@ Paint.prototype.setLayers = function setLayers (layers) {
 
 	this.rebuildPublicDrawingIndexes();
 	this.resize();
+	this.dispatchEvent({ type: "layerchange" });
 };
 
 Paint.prototype.setLoadingImage = function setLoadingImage (image) {
@@ -7026,10 +7032,29 @@ Paint.prototype.isDeepZoomDrawingDisabled = function isDeepZoomDrawingDisabled (
 	return !!(this.public && typeof this.public.zoom === "number" && this.public.zoom < minZoom - 1e-9);
 };
 
+Paint.prototype.getOverviewLevel = function getOverviewLevel (zoomFactor) {
+	var zoom = typeof zoomFactor === "number" && isFinite(zoomFactor) && zoomFactor > 0
+		? zoomFactor
+		: (this.public && typeof this.public.zoom === "number" ? this.public.zoom : 1);
+	var base = typeof this.OVERVIEW_BASE_ZOOM === "number" ? this.OVERVIEW_BASE_ZOOM : 0.25;
+	var maxLevel = typeof this.MAX_OVERVIEW_LEVEL === "number" ? this.MAX_OVERVIEW_LEVEL : 8;
+	if (!(zoom > 0) || !isFinite(zoom)) return 0;
+	var level = Math.round(Math.log(base / zoom) / Math.LN2);
+	if (!isFinite(level) || level <= 0) return 0;
+	if (level > maxLevel) return maxLevel;
+	return level;
+};
+
+Paint.prototype.isOverviewActive = function isOverviewActive () {
+	return this.overviewLevel > 0;
+};
+
 Paint.prototype.updateChunkLoadingState = function updateChunkLoadingState (zoomFactor, leftTopX, leftTopY) {
+	var level = this.getOverviewLevel(zoomFactor);
+	this.overviewLevel = level;
 	var count = this.getVisibleChunkCount(zoomFactor, leftTopX, leftTopY);
 	var limit = typeof this.MAX_VISIBLE_CHUNKS_TO_LOAD === "number" ? this.MAX_VISIBLE_CHUNKS_TO_LOAD : 1200;
-	var paused = count > limit;
+	var paused = level > 0 || count > limit;
 	this.chunkLoadingPaused = paused;
 	for (var k = 0; k < this.layerOrder.length; k++) {
 		var state = this.layerStates[this.layerOrder[k]];
