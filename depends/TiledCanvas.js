@@ -9,6 +9,7 @@ function TiledCanvas (canvas, settings) {
     this.affecting = [[0, 0], [0, 0]];
     this.chunks = {};
     // this.chunks[chunkX][chunkY] is a context or 'empty'
+    this.chunkLoadingPaused = false;
 
     this.settings = this.normalizeDefaults(settings, this.defaultSettings);
     this.contextQueue = [];
@@ -159,6 +160,7 @@ TiledCanvas.prototype.drawChunk = function drawChunk (chunkX, chunkY) {
         this.ctx.drawImage(this.chunks[chunkX][chunkY].canvas, ((chunkX * this.settings.chunkSize) - this.leftTopX) * this.zoom, ((chunkY * this.settings.chunkSize) - this.leftTopY) * this.zoom, this.settings.chunkSize * this.zoom, this.settings.chunkSize * this.zoom);
 
     } else if(typeof this.requestUserChunk == "function") {
+        if (this.chunkLoadingPaused) return;
         this.requestChunk(chunkX, chunkY);
         this.drawLoadingChunk(chunkX, chunkY);
     }

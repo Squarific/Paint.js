@@ -23,6 +23,7 @@
 	this.activeLayerId = 0;
 	this.hiddenLayers = {}; // layer id -> true when hidden for this user
 	this.loadingImage = null;
+	this.chunkLoadingPaused = false;
 	this.stampImages = this.createStampImages();
 	this.requestUserChunk = null;
 	this.initialLayerDefinitions = [
@@ -113,9 +114,11 @@
 Paint.prototype.MAX_RANDOM_COORDS = 1048576;
 Paint.prototype.FIX_CANVAS_PIXEL_SIZE = 0;
 Paint.prototype.PATH_PRECISION = 1000;
-Paint.prototype.MIN_ZOOM = 0.02;
+Paint.prototype.MIN_ZOOM = 0.001;
 Paint.prototype.MAX_ZOOM = 10;
 Paint.prototype.DEEP_ZOOM_THRESHOLD = 0.1;
+Paint.prototype.MIN_DRAW_ZOOM = 0.1;
+Paint.prototype.MAX_VISIBLE_CHUNKS_TO_LOAD = 1200;
 Paint.prototype.MIN_PATH_WIDTH = 1.001;
 Paint.prototype.FILL_MAX_PIXELS = 500000;
 Paint.prototype.FILL_WARNING_THRESHOLD = 50000;
@@ -5835,11 +5838,18 @@ Paint.prototype.exectool = function exectool (event) {
 
 	if (typeof this.tools[this.current_tool] == "function") {
 		var blockedByHiddenLayer = typeof event === "object" && this.isDrawingTool(this.current_tool) && !this.isActiveLayerVisible();
+		var blockedByDeepZoom = typeof event === "object" && this.isDrawingTool(this.current_tool) && this.isDeepZoomDrawingDisabled();
 		if (blockedByHiddenLayer) {
 			this.leftClick = false;
 			this.rightClick = false;
 			if (event.type === "mousedown" || event.type === "touchstart") {
 				this.dispatchEvent({ type: "blockeddrawing" });
+			}
+		} else if (blockedByDeepZoom) {
+			this.leftClick = false;
+			this.rightClick = false;
+			if (event.type === "mousedown" || event.type === "touchstart") {
+				this.dispatchEvent({ type: "drawingdisabled", reason: "zoom" });
 			}
 		} else if (this.current_tool !== "select" && this.rightClick && event.altKey) { // right click
 			this.tools["change_size"](this, event);
@@ -6304,7 +6314,7 @@ Paint.prototype.clampZoom = function clampZoom (zoomFactor) {
 	zoomFactor = Number(zoomFactor);
 	if (!isFinite(zoomFactor)) zoomFactor = 1;
 	if ((zoomFactor > 0.98) && (zoomFactor < 1.02)) zoomFactor = 1;
-	var minZoom = typeof this.MIN_ZOOM === "number" ? this.MIN_ZOOM : 0.02;
+	var minZoom = typeof this.MIN_ZOOM === "number" ? this.MIN_ZOOM : 0.001;
 	var maxZoom = typeof this.MAX_ZOOM === "number" ? this.MAX_ZOOM : 10;
 	if (zoomFactor < minZoom) zoomFactor = minZoom;
 	if (zoomFactor > maxZoom) zoomFactor = maxZoom;
@@ -6359,7 +6369,28 @@ Paint.prototype.getVisibleChunkCount = function getVisibleChunkCount (zoomFactor
 	return total;
 };
 
+Paint.prototype.isDeepZoomDrawingDisabled = function isDeepZoomDrawingDisabled () {
+	var minZoom = typeof this.MIN_DRAW_ZOOM === "number" ? this.MIN_DRAW_ZOOM : 0.1;
+	return !!(this.public && typeof this.public.zoom === "number" && this.public.zoom < minZoom - 1e-9);
+};
+
+Paint.prototype.updateChunkLoadingState = function updateChunkLoadingState (zoomFactor, leftTopX, leftTopY) {
+	var count = this.getVisibleChunkCount(zoomFactor, leftTopX, leftTopY);
+	var limit = typeof this.MAX_VISIBLE_CHUNKS_TO_LOAD === "number" ? this.MAX_VISIBLE_CHUNKS_TO_LOAD : 1200;
+	var paused = count > limit;
+	this.chunkLoadingPaused = paused;
+	for (var k = 0; k < this.layerOrder.length; k++) {
+		var state = this.layerStates[this.layerOrder[k]];
+		if (!state) continue;
+		if (state.background) state.background.chunkLoadingPaused = paused;
+		if (state.public) state.public.chunkLoadingPaused = paused;
+		if (state.local) state.local.chunkLoadingPaused = paused;
+	}
+	return paused;
+};
+
 Paint.prototype.applyViewTransform = function applyViewTransform (zoomFactor, leftTopX, leftTopY) {
+	this.updateChunkLoadingState(zoomFactor, leftTopX, leftTopY);
 	this.absoluteZoomLayers(zoomFactor);
 
 	this.goto(leftTopX, leftTopY);
