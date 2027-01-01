@@ -21,7 +21,6 @@ TiledCanvas.prototype.MAX_DRAW_TIME = 1000 / 30;
 
 TiledCanvas.prototype.defaultSettings = {
     chunkSize: 1024,                      // The size of the chunks in pixels
-    fadeTime: 500,                       // Fade time for the loading animation
     maxLoadedChunks: 100,                 // We'll try never loading more than this amount of chunks if possible
 	blurOnZoom: true,
 	zoomLevelToPixelate: 5
@@ -154,49 +153,28 @@ TiledCanvas.prototype.breakDraw = function breakDraw (chunkX, chunkY, startChunk
 TiledCanvas.prototype.drawChunk = function drawChunk (chunkX, chunkY) {
     if (this.chunks[chunkX] && this.chunks[chunkX][chunkY]) {
         if (this.chunks[chunkX][chunkY] == "empty") return;
-	
+
 		this.chunks[chunkX][chunkY].lastDrawn = Date.now();
 
         this.ctx.drawImage(this.chunks[chunkX][chunkY].canvas, ((chunkX * this.settings.chunkSize) - this.leftTopX) * this.zoom, ((chunkY * this.settings.chunkSize) - this.leftTopY) * this.zoom, this.settings.chunkSize * this.zoom, this.settings.chunkSize * this.zoom);
 
-		if (!this.breakDrawing && this.chunks[chunkX][chunkY].addedTime)
-			this.drawFade(chunkX, chunkY);
-		
     } else if(typeof this.requestUserChunk == "function") {
         this.requestChunk(chunkX, chunkY);
-		
-		if (this.breakDrawing) {
-			this.ctx.fillStyle = "#456789";
-			this.ctx.fillRect(((chunkX * this.settings.chunkSize) - this.leftTopX) * this.zoom, ((chunkY * this.settings.chunkSize) - this.leftTopY) * this.zoom, this.settings.chunkSize * this.zoom, this.settings.chunkSize * this.zoom);
-		} else if (this.loadingImage) {
-            this.ctx.drawImage(this.loadingImage, ((chunkX * this.settings.chunkSize) - this.leftTopX) * this.zoom, ((chunkY * this.settings.chunkSize) - this.leftTopY) * this.zoom, this.settings.chunkSize * this.zoom, this.settings.chunkSize * this.zoom);
-        }
+        this.drawLoadingChunk(chunkX, chunkY);
     }
 };
 
-TiledCanvas.prototype.drawFade = function drawFade (chunkX, chunkY) {
-	if (!this.loadingImage) return;
-	
-	// If this chunk got recently added we want a fade effect
-	// If we are breakdrawing though, we don't wanna be fancy
-	var deltaAdded = Date.now() - this.chunks[chunkX][chunkY].addedTime;
-	this.ctx.globalAlpha = Math.max(0, 1 - deltaAdded / this.settings.fadeTime);
+TiledCanvas.prototype.drawLoadingChunk = function drawLoadingChunk (chunkX, chunkY) {
+	var x = ((chunkX * this.settings.chunkSize) - this.leftTopX) * this.zoom;
+	var y = ((chunkY * this.settings.chunkSize) - this.leftTopY) * this.zoom;
+	var size = this.settings.chunkSize * this.zoom;
 
-	if (deltaAdded > this.settings.fadeTime)
-		delete this.chunks[chunkX][chunkY].addedTime;
-
-	// Force a redraw to avoid optimization of not drawing
-	this.redrawOnce();
-
-	var originalwidth = this.settings.chunkSize * this.zoom;
-	var width = originalwidth * this.ctx.globalAlpha;
-	this.ctx.drawImage(this.loadingImage,
-		((chunkX * this.settings.chunkSize) - this.leftTopX) * this.zoom + (originalwidth - width) / 2,
-		((chunkY * this.settings.chunkSize) - this.leftTopY) * this.zoom + (originalwidth - width) / 2,
-		width,
-		width);
-
-	this.ctx.globalAlpha = 1;
+	if (this.loadingImage) {
+		this.ctx.drawImage(this.loadingImage, x, y, size, size);
+	} else {
+		this.ctx.fillStyle = "#456789";
+		this.ctx.fillRect(x, y, size, size);
+	}
 };
 
 TiledCanvas.prototype.drawToCanvas = function drawToCanvas (canvas, from, to) {		
@@ -426,7 +404,6 @@ TiledCanvas.prototype.setUserChunk = function setUserChunk (chunkX, chunkY, imag
     // Draw the chunk
     this.chunks[chunkX] = this.chunks[chunkX] || {};
     this.chunks[chunkX][chunkY] =  this.newCtx(this.settings.chunkSize, this.settings.chunkSize, -chunkX * this.settings.chunkSize, -chunkY * this.settings.chunkSize);
-    this.chunks[chunkX][chunkY].addedTime = Date.now();
 
     if (image) this.chunks[chunkX][chunkY].drawImage(image, chunkX * this.settings.chunkSize, chunkY * this.settings.chunkSize);
 
