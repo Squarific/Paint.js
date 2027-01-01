@@ -12,6 +12,10 @@
 	this.textFontFamily = this.normalizeTextFontFamily(this.settings.textFontFamily);
 	this.textBold = !!this.settings.textBold;
 	this.textItalic = !!this.settings.textItalic;
+	this.textLineHeight = this.normalizeTextLineHeight(this.settings.textLineHeight);
+	this.textAlign = this.normalizeTextAlign(this.settings.textAlign);
+	this.textValign = this.normalizeTextValign(this.settings.textValign);
+	this.textEffect = this.normalizeTextEffect(this.settings.textEffect);
 	this.shapeKind = this.normalizeShapeKind(this.settings.shapeKind);
 	this.shapeMode = this.normalizeShapeMode(this.settings.shapeMode);
 	this.gradientKind = this.normalizeGradientKind(this.settings.gradientKind);
@@ -159,6 +163,10 @@ Paint.prototype.defaultSettings = {
 	textFontFamily: "sans-serif",
 	textBold: false,
 	textItalic: false,
+	textLineHeight: 1.2,
+	textAlign: "left",
+	textValign: "baseline",
+	textEffect: "none",
 	shapeKind: "rectangle",
 	shapeMode: "both",
 	gradientKind: "linear",
@@ -573,6 +581,37 @@ Paint.prototype.syncTextRotationControl = function syncTextRotationControl () {
 	if (control.integerOutput) control.integerOutput.textContent = Math.round(this.textRotation) + "°";
 };
 
+Paint.prototype.normalizeTextLineHeight = function normalizeTextLineHeight (value) {
+	var valueNumber = Number(value);
+	if (!isFinite(valueNumber)) valueNumber = 1.2;
+	if (valueNumber > 10) valueNumber = valueNumber / 100;
+	if (valueNumber < 0.5) valueNumber = 0.5;
+	if (valueNumber > 3) valueNumber = 3;
+	return valueNumber;
+};
+
+Paint.prototype.normalizeTextAlign = function normalizeTextAlign (value) {
+	return value === "center" || value === "right" ? value : "left";
+};
+
+Paint.prototype.normalizeTextValign = function normalizeTextValign (value) {
+	if (value === "top" || value === "middle" || value === "bottom") return value;
+	return "baseline";
+};
+
+Paint.prototype.normalizeTextEffect = function normalizeTextEffect (value) {
+	if (value === "outline" || value === "background") return value;
+	return "none";
+};
+
+Paint.prototype.normalizeTextContent = function normalizeTextContent (text) {
+	if (typeof text !== "string") return "";
+	text = text.replace(/\r\n?/g, "\n");
+	var lines = text.split("\n").slice(0, 32);
+	text = lines.join("\n");
+	return text.slice(0, 2048);
+};
+
 Paint.prototype.syncTextFormatControls = function syncTextFormatControls () {
 	var controls = this.controls && this.controls.byName;
 	if (!controls) return;
@@ -582,6 +621,130 @@ Paint.prototype.syncTextFormatControls = function syncTextFormatControls () {
 	if (boldControl && typeof boldControl.setValue === "function") boldControl.setValue(this.textBold);
 	var italicControl = controls["text-italic"];
 	if (italicControl && typeof italicControl.setValue === "function") italicControl.setValue(this.textItalic);
+	var heightControl = controls["text-line-height"];
+	if (heightControl && heightControl.input) heightControl.input.value = Math.round(this.textLineHeight * 100);
+	if (heightControl && heightControl.integerOutput) heightControl.integerOutput.textContent = Math.round(this.textLineHeight * 100) + "%";
+	var alignControl = controls["text-align"];
+	if (alignControl && alignControl.input) alignControl.input.value = this.textAlign;
+	var valignControl = controls["text-valign"];
+	if (valignControl && valignControl.input) valignControl.input.value = this.textValign;
+	var effectControl = controls["text-effect"];
+	if (effectControl && effectControl.input) effectControl.input.value = this.textEffect;
+};
+
+Paint.prototype.getTextRenderLayout = function getTextRenderLayout (measureContext, drawing, scale) {
+	scale = scale || 1;
+	var fontSize = Math.max(1, Number(drawing.size) * scale);
+	var lineHeightFactor = this.normalizeTextLineHeight(drawing.lineHeight);
+	var lineHeightPx = fontSize * lineHeightFactor;
+	var font = this.buildTextFont(fontSize, drawing.fontFamily, drawing.bold, drawing.italic);
+	measureContext.font = font;
+	var text = this.normalizeTextContent(drawing.text);
+	var lines = text.split("\n");
+	if (!lines.length) lines = [""];
+	var widths = [];
+	var maxWidth = 0;
+	for (var k = 0; k < lines.length; k++) {
+		var width = measureContext.measureText(lines[k]).width;
+		widths.push(width);
+		if (width > maxWidth) maxWidth = width;
+	}
+	var align = this.normalizeTextAlign(drawing.align);
+	var valign = this.normalizeTextValign(drawing.valign);
+	var baselines = [];
+	var localMinY, localMaxY, textBaseline;
+	if (valign === "baseline") {
+		textBaseline = "alphabetic";
+		for (var b = 0; b < lines.length; b++) baselines.push(b * lineHeightPx);
+		localMinY = -fontSize;
+		localMaxY = (lines.length - 1) * lineHeightPx + fontSize * 0.4;
+	} else {
+		textBaseline = "middle";
+		var totalHeight = lines.length * lineHeightPx;
+		var top = valign === "top" ? 0 : (valign === "middle" ? -totalHeight / 2 : -totalHeight);
+		for (var m = 0; m < lines.length; m++) baselines.push(top + lineHeightPx * (m + 0.5));
+		localMinY = top;
+		localMaxY = top + totalHeight;
+	}
+	var minX = align === "left" ? 0 : (align === "center" ? -maxWidth / 2 : -maxWidth);
+	var maxX = align === "left" ? maxWidth : (align === "center" ? maxWidth / 2 : 0);
+	return {
+		font: font,
+		fontSize: fontSize,
+		lineHeightPx: lineHeightPx,
+		textBaseline: textBaseline,
+		lines: lines,
+		widths: widths,
+		baselines: baselines,
+		textAlign: align,
+		localMinX: minX,
+		localMinY: localMinY,
+		localMaxX: maxX,
+		localMaxY: localMaxY
+	};
+};
+
+Paint.prototype.getTextWorldBounds = function getTextWorldBounds (drawing) {
+	var measureCanvas = document.createElement("canvas");
+	var measureCtx = measureCanvas.getContext("2d");
+	var layout = this.getTextRenderLayout(measureCtx, drawing, 1);
+	var rotation = this.normalizeTextRotation(drawing.rotation);
+	var corners = [
+		[layout.localMinX, layout.localMinY],
+		[layout.localMaxX, layout.localMinY],
+		[layout.localMaxX, layout.localMaxY],
+		[layout.localMinX, layout.localMaxY]
+	];
+	var angle = rotation * Math.PI / 180;
+	var cos = Math.cos(angle), sin = Math.sin(angle);
+	var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+	for (var k = 0; k < corners.length; k++) {
+		var cx = drawing.x + corners[k][0] * cos - corners[k][1] * sin;
+		var cy = drawing.y + corners[k][0] * sin + corners[k][1] * cos;
+		minX = Math.min(minX, cx); minY = Math.min(minY, cy);
+		maxX = Math.max(maxX, cx); maxY = Math.max(maxY, cy);
+	}
+	var pad = drawing.outlineColor ? Math.max(1, drawing.size * 0.15) : (drawing.backgroundColor ? 1 : 0);
+	return { minX: minX - pad, minY: minY - pad, maxX: maxX + pad, maxY: maxY + pad };
+};
+
+Paint.prototype.drawTextOnContext = function drawTextOnContext (context, drawing, scale, offsetX, offsetY, layout) {
+	scale = scale || 1;
+	if (!layout) {
+		var measureCanvas = document.createElement("canvas");
+		layout = this.getTextRenderLayout(measureCanvas.getContext("2d"), drawing, scale);
+	}
+	var rotation = this.normalizeTextRotation(drawing.rotation);
+	var color = drawing.color && typeof drawing.color.toRgbString === "function" ? drawing.color.toRgbString() : tinycolor(drawing.color || "#000000").toRgbString();
+	context.save();
+	context.translate(offsetX || 0, offsetY || 0);
+	if (rotation) context.rotate(rotation * Math.PI / 180);
+	context.font = layout.font;
+	context.textAlign = layout.textAlign;
+	context.textBaseline = layout.textBaseline;
+	if (drawing.backgroundColor) {
+		context.fillStyle = drawing.backgroundColor;
+		var bgPad = layout.fontSize * 0.12;
+		var boxHeight = layout.textBaseline === "middle" ? layout.lineHeightPx : layout.fontSize * 1.25;
+		for (var b = 0; b < layout.lines.length; b++) {
+			var lineWidth = layout.widths[b];
+			var boxX = layout.textAlign === "left" ? 0 : (layout.textAlign === "center" ? -lineWidth / 2 : -lineWidth);
+			var boxY = layout.textBaseline === "middle" ? layout.baselines[b] - boxHeight / 2 : layout.baselines[b] - layout.fontSize * 0.95;
+			context.fillRect(boxX - bgPad, boxY, lineWidth + bgPad * 2, boxHeight);
+		}
+	}
+	if (drawing.outlineColor) {
+		context.strokeStyle = drawing.outlineColor;
+		context.lineWidth = Math.max(1, layout.fontSize * 0.12);
+		context.lineJoin = "round";
+	}
+	context.fillStyle = color;
+	for (var k = 0; k < layout.lines.length; k++) {
+		var line = layout.lines[k];
+		if (drawing.outlineColor) context.strokeText(line, 0, layout.baselines[k]);
+		context.fillText(line, 0, layout.baselines[k]);
+	}
+	context.restore();
 };
 
 Paint.prototype.normalizeShapeKind = function normalizeShapeKind (value) {
@@ -1380,6 +1543,42 @@ Paint.prototype.setTextItalic = function setTextItalic (value) {
 	return this.textItalic;
 };
 
+Paint.prototype.setTextLineHeight = function setTextLineHeight (value) {
+	this.textLineHeight = this.normalizeTextLineHeight(value);
+	this.settings.textLineHeight = this.textLineHeight;
+	this.syncTextFormatControls();
+	this.redrawTextPreview();
+	this.dispatchTextFormatChange();
+	return this.textLineHeight;
+};
+
+Paint.prototype.setTextAlign = function setTextAlign (value) {
+	this.textAlign = this.normalizeTextAlign(value);
+	this.settings.textAlign = this.textAlign;
+	this.syncTextFormatControls();
+	this.redrawTextPreview();
+	this.dispatchTextFormatChange();
+	return this.textAlign;
+};
+
+Paint.prototype.setTextValign = function setTextValign (value) {
+	this.textValign = this.normalizeTextValign(value);
+	this.settings.textValign = this.textValign;
+	this.syncTextFormatControls();
+	this.redrawTextPreview();
+	this.dispatchTextFormatChange();
+	return this.textValign;
+};
+
+Paint.prototype.setTextEffect = function setTextEffect (value) {
+	this.textEffect = this.normalizeTextEffect(value);
+	this.settings.textEffect = this.textEffect;
+	this.syncTextFormatControls();
+	this.redrawTextPreview();
+	this.dispatchTextFormatChange();
+	return this.textEffect;
+};
+
 Paint.prototype.toggleTextBold = function toggleTextBold () {
 	return this.setTextBold(!this.textBold);
 };
@@ -1388,23 +1587,38 @@ Paint.prototype.toggleTextItalic = function toggleTextItalic () {
 	return this.setTextItalic(!this.textItalic);
 };
 
+Paint.prototype.getTextEffectColors = function getTextEffectColors () {
+	var color = this.current_color && typeof this.current_color.toRgbString === "function" ? this.current_color.toRgbString() : "#000000";
+	var rgb = tinycolor(color).toRgb ? tinycolor(color).toRgb() : { r: 0, g: 0, b: 0 };
+	var luminance = (rgb.r * 299 + rgb.g * 587 + rgb.b * 114) / 1000;
+	var contrast = luminance < 128 ? "#ffffff" : "#000000";
+	return { outlineColor: contrast, backgroundColor: contrast };
+};
+
 Paint.prototype.drawTextPreview = function drawTextPreview (text, x, y) {
 	var context = this.effectsCanvasCtx;
 	context.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
 	if (!text) return;
-
+	var previewColor = this.current_color && typeof this.current_color.toRgbString === "function" ? this.current_color : tinycolor("#000000");
+	var effect = this.getTextEffectColors();
+	var drawing = {
+		text: this.normalizeTextContent(text),
+		x: 0, y: 0, size: this.current_size,
+		color: previewColor,
+		rotation: this.textRotation || 0,
+		fontFamily: this.textFontFamily,
+		bold: !!this.textBold,
+		italic: !!this.textItalic,
+		lineHeight: this.textLineHeight,
+		align: this.textAlign,
+		valign: this.textValign
+	};
+	if (this.textEffect === "outline") drawing.outlineColor = effect.outlineColor;
+	if (this.textEffect === "background") drawing.backgroundColor = effect.backgroundColor;
 	context.save();
 	var textClip = this.getSelectionClip();
 	if (textClip) this.applyScreenClip(context, textClip);
-	context.font = this.buildTextFont(this.current_size * this.local.zoom, this.textFontFamily, this.textBold, this.textItalic);
-	if (this.current_color && this.current_color.type === "gradient") {
-		context.fillStyle = this.current_color[0] ? this.current_color[0].color.toRgbString() : "#000000";
-	} else {
-		context.fillStyle = this.current_color && typeof this.current_color.toRgbString === "function" ? this.current_color.toRgbString() : "#000000";
-	}
-	context.translate(x, y);
-	context.rotate(this.textRotation * Math.PI / 180);
-	context.fillText(text.slice(0, 256), 0, 0);
+	this.drawTextOnContext(context, drawing, this.local.zoom, x, y);
 	context.restore();
 };
 
@@ -6815,6 +7029,58 @@ Paint.prototype.createControlArray = function createControlArray () {
 		value: this.textItalic,
 		action: this.setTextItalic.bind(this)
 	}, {
+		name: "text-line-height",
+		type: "integer",
+		classAppend: "text-line-height ",
+		range: true,
+		text: "Line height",
+		title: "Text line height (%)",
+		tool: "text",
+		min: 80,
+		max: 250,
+		value: Math.round(this.textLineHeight * 100),
+		action: function (value) { this.setTextLineHeight(parseInt(value, 10)); }.bind(this)
+	}, {
+		name: "text-align",
+		type: "select",
+		text: "Align",
+		title: "Text horizontal alignment",
+		tool: "text",
+		options: [
+			{ value: "left", label: "Left" },
+			{ value: "center", label: "Center" },
+			{ value: "right", label: "Right" }
+		],
+		value: this.textAlign,
+		action: this.setTextAlign.bind(this)
+	}, {
+		name: "text-valign",
+		type: "select",
+		text: "Anchor",
+		title: "Text vertical anchor",
+		tool: "text",
+		options: [
+			{ value: "baseline", label: "Baseline" },
+			{ value: "top", label: "Top" },
+			{ value: "middle", label: "Middle" },
+			{ value: "bottom", label: "Bottom" }
+		],
+		value: this.textValign,
+		action: this.setTextValign.bind(this)
+	}, {
+		name: "text-effect",
+		type: "select",
+		text: "Effect",
+		title: "Text outline or background",
+		tool: "text",
+		options: [
+			{ value: "none", label: "None" },
+			{ value: "outline", label: "Outline" },
+			{ value: "background", label: "Background" }
+		],
+		value: this.textEffect,
+		action: this.setTextEffect.bind(this)
+	}, {
 		name: "shape-kind",
 		type: "select",
 		text: "Shape",
@@ -8370,12 +8636,13 @@ Paint.prototype.tools = {
 			scaledCoords = paint.scaledCoords(targetCoords, event);
 		}
 
-		// Create an input for the text if one doesn't exist
+		// Create a multiline textarea for the text if one doesn't exist
 		if (!paint.textToolInput) {
-			paint.textToolInput = document.createElement("input");
+			paint.textToolInput = document.createElement("textarea");
 
 			paint.textToolInput.className = "paint-texttool";
-			paint.textToolInput.placeholder = "Type some text";
+			paint.textToolInput.placeholder = "Type some text (Enter for a new line)";
+			paint.textToolInput.rows = 2;
 			
 			paint.container.appendChild(paint.textToolInput);
 			paint.textToolInput.addEventListener("input", function () {
@@ -8392,9 +8659,11 @@ Paint.prototype.tools = {
 
 		if ((event.type == "mouseup" || event.type == "touchend") && scaledCoords && paint.textToolInput.value) {
 			paint.lastMovePoint = scaledCoords;
-			paint.addUserDrawing({
+			var textValue = paint.normalizeTextContent(paint.textToolInput.value);
+			var effectColors = paint.getTextEffectColors();
+			var textDrawing = {
 				type: "text",
-				text: paint.textToolInput.value.slice(0, 256) || "",
+				text: textValue,
 				x: Math.round(paint.local.leftTopX + (scaledCoords[0] / paint.local.zoom)),
 				y: Math.round(paint.local.leftTopY + (scaledCoords[1] / paint.local.zoom)),
 				size: paint.current_size,
@@ -8402,8 +8671,14 @@ Paint.prototype.tools = {
 				rotation: paint.textRotation || 0,
 				fontFamily: paint.textFontFamily,
 				bold: !!paint.textBold,
-				italic: !!paint.textItalic
-			});
+				italic: !!paint.textItalic,
+				lineHeight: paint.textLineHeight,
+				align: paint.textAlign,
+				valign: paint.textValign
+			};
+			if (paint.textEffect === "outline") textDrawing.outlineColor = effectColors.outlineColor;
+			else if (paint.textEffect === "background") textDrawing.backgroundColor = effectColors.backgroundColor;
+			paint.addUserDrawing(textDrawing);
 			paint.textToolInput.value = "";
 			paint.lastToolText = "";
 			paint.effectsCanvasCtx.clearRect(0, 0, paint.effectsCanvas.width, paint.effectsCanvas.height);
@@ -8411,13 +8686,13 @@ Paint.prototype.tools = {
 
 		if ((event.type == "mousemove" || event.type == "touchmove") && scaledCoords) {
 			paint.lastMovePoint = scaledCoords;
-			paint.lastToolText = paint.textToolInput.value.slice(0, 256);
+			paint.lastToolText = paint.normalizeTextContent(paint.textToolInput.value);
 			paint.drawTextPreview(paint.lastToolText, scaledCoords[0], scaledCoords[1]);
 		}
 
 		if (event == "redraw") {
 			if (paint.lastMovePoint) {
-				paint.lastToolText = paint.textToolInput.value.slice(0, 256);
+				paint.lastToolText = paint.normalizeTextContent(paint.textToolInput.value);
 				paint.drawTextPreview(paint.lastToolText, paint.lastMovePoint[0], paint.lastMovePoint[1]);
 			}
 		}
@@ -8633,54 +8908,16 @@ Paint.prototype.drawFunctions = {
 		this.drawPath(drawing, context, tiledCanvas);
 	},
 	text: function (context, drawing, tiledCanvas) {
-		var rotation = typeof drawing.rotation === "number" && isFinite(drawing.rotation) ? drawing.rotation : 0;
-		var color = drawing.color && typeof drawing.color.toRgbString === "function" ? drawing.color.toRgbString() : tinycolor(drawing.color || "#000000").toRgbString();
-		var font = this.buildTextFont(drawing.size, drawing.fontFamily, drawing.bold, drawing.italic);
-
+		var measureContext = document.createElement("canvas").getContext("2d");
+		var layout = this.getTextRenderLayout(measureContext, drawing, 1);
+		var bounds = this.getTextWorldBounds(drawing);
 		context.save();
 		if (drawing.clip) this.applyWorldClip(context, drawing.clip);
-		context.font = font;
-		context.fillStyle = color;
-		if (rotation) {
-			context.translate(drawing.x, drawing.y);
-			context.rotate(rotation * Math.PI / 180);
-			context.fillText(drawing.text, 0, 0);
-		} else {
-			context.fillText(drawing.text, drawing.x, drawing.y);
-		}
+		this.drawTextOnContext(context, drawing, 1, drawing.x, drawing.y, layout);
 		context.restore();
 
 		if (tiledCanvas) {
-			// Context can't be used because it's a tiledCanvas context
-			// and that doesnt have a meastureText function that actually returns
-			// valid data, so we need to create a hidden context
-			var hiddenContext = document.createElement("canvas").getContext("2d");
-			hiddenContext.font = font;
-			var textWidth = hiddenContext.measureText(drawing.text).width;
-
-			if (rotation) {
-				var angle = rotation * Math.PI / 180;
-				var cos = Math.cos(angle);
-				var sin = Math.sin(angle);
-				var corners = [
-					[0, -drawing.size],
-					[textWidth, -drawing.size],
-					[textWidth, drawing.size * 0.4],
-					[0, drawing.size * 0.4]
-				];
-				var minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-				for (var k = 0; k < corners.length; k++) {
-					var cornerX = drawing.x + corners[k][0] * cos - corners[k][1] * sin;
-					var cornerY = drawing.y + corners[k][0] * sin + corners[k][1] * cos;
-					minX = Math.min(minX, cornerX);
-					minY = Math.min(minY, cornerY);
-					maxX = Math.max(maxX, cornerX);
-					maxY = Math.max(maxY, cornerY);
-				}
-				tiledCanvas.drawingRegion(minX, minY, maxX, maxY, drawing.size);
-			} else {
-				tiledCanvas.drawingRegion(drawing.x, drawing.y - drawing.size, drawing.x + textWidth, drawing.y, drawing.size);
-			}
+			tiledCanvas.drawingRegion(bounds.minX, bounds.minY, bounds.maxX, bounds.maxY, 0);
 			tiledCanvas.executeNoRedraw();
 		}
 	},
