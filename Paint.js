@@ -6174,16 +6174,10 @@ Paint.prototype.updateTouchGesture = function updateTouchGesture (pointA, pointB
 		leftTopY === gesture.lastLeftTopY) {
 		return false;
 	}
-	var self = this;
-	this.guardZoomOut(zoom, function (guardedZoom) {
-		var nextLeftTopX = gesture.anchorWorldX - (metrics.midX / guardedZoom);
-		var nextLeftTopY = gesture.anchorWorldY - (metrics.midY / guardedZoom);
-		if (!isFinite(nextLeftTopX) || !isFinite(nextLeftTopY)) return;
-		gesture.lastZoom = guardedZoom;
-		gesture.lastLeftTopX = nextLeftTopX;
-		gesture.lastLeftTopY = nextLeftTopY;
-		self.applyViewTransform(guardedZoom, nextLeftTopX, nextLeftTopY);
-	});
+	gesture.lastZoom = zoom;
+	gesture.lastLeftTopX = leftTopX;
+	gesture.lastLeftTopY = leftTopY;
+	this.applyViewTransform(zoom, leftTopX, leftTopY);
 	return true;
 };
 
@@ -6979,25 +6973,6 @@ Paint.prototype.clampZoom = function clampZoom (zoomFactor) {
 	return zoomFactor;
 };
 
-Paint.prototype.guardZoomOut = function guardZoomOut (zoomFactor, apply) {
-	zoomFactor = this.clampZoom(zoomFactor);
-	var threshold = typeof this.DEEP_ZOOM_THRESHOLD === "number" ? this.DEEP_ZOOM_THRESHOLD : 0.1;
-	var currentZoom = this.public && typeof this.public.zoom === "number" ? this.public.zoom : 1;
-	if (currentZoom >= threshold && zoomFactor < threshold && typeof this.onDeepZoomOut === "function") {
-		var self = this;
-		this.onDeepZoomOut({
-			currentZoom: currentZoom,
-			targetZoom: zoomFactor,
-			threshold: threshold
-		}, function (allowed) {
-			if (!allowed) return;
-			apply.call(self, self.clampZoom(zoomFactor));
-		});
-		return;
-	}
-	apply.call(this, zoomFactor);
-};
-
 Paint.prototype.getVisibleChunkCount = function getVisibleChunkCount (zoomFactor, leftTopX, leftTopY) {
 	if (!this.canvasArray || !this.canvasArray[0]) return 0;
 	var view = this.public || {};
@@ -7088,44 +7063,40 @@ Paint.prototype.applyViewTransform = function applyViewTransform (zoomFactor, le
 };
 
 Paint.prototype.zoomToPoint = function zoomToPoint(zoomFactor, pointX, pointY){
-	var self = this;
 	zoomFactor = this.clampZoom(zoomFactor);
-	this.guardZoomOut(zoomFactor, function (guardedZoom) {
-		var worldPointX = self.public.leftTopX + (pointX / self.public.zoom);
-		var worldPointY = self.public.leftTopY + (pointY / self.public.zoom);
 
-		var ratioX = (worldPointX - self.public.leftTopX) / (self.canvasArray[0].width / self.public.zoom);
-		var ratioY = (worldPointY - self.public.leftTopY) / (self.canvasArray[0].height / self.public.zoom);
+	pointX = this.public.leftTopX + (pointX / this.public.zoom);
+	pointY = this.public.leftTopY + (pointY / this.public.zoom);
 
-		var newX = worldPointX - ((ratioX * self.canvasArray[0].width) / guardedZoom);
-		var newY = worldPointY - ((ratioY * self.canvasArray[0].height) / guardedZoom);
+	var ratioX = (pointX - this.public.leftTopX) / (this.canvasArray[0].width / this.public.zoom);
+	var ratioY = (pointY - this.public.leftTopY) / (this.canvasArray[0].height / this.public.zoom);
 
-		if (guardedZoom == 1) {
-			newX = Math.round(newX);
-			newY = Math.round(newY);
-		}
+	var newX = pointX - ((ratioX * this.canvasArray[0].width) / zoomFactor);
+	var newY = pointY - ((ratioY * this.canvasArray[0].height) / zoomFactor);
 
-		self.applyViewTransform(guardedZoom, newX, newY);
-	});
+	if (zoomFactor == 1) {
+		newX = Math.round(newX);
+		newY = Math.round(newY);
+	}
+
+	this.applyViewTransform(zoomFactor, newX, newY);
 };
 
 Paint.prototype.zoomAbsolute = function zoomAbsolute (zoomFactor) {
-	var self = this;
 	zoomFactor = this.clampZoom(zoomFactor);
-	this.guardZoomOut(zoomFactor, function (guardedZoom) {
-		var currentMiddleX = self.public.leftTopX + self.canvasArray[0].width / self.public.zoom / 2;
-		var currentMiddleY = self.public.leftTopY + self.canvasArray[0].height / self.public.zoom / 2;
 
-		var newX = currentMiddleX - self.canvasArray[0].width / guardedZoom / 2;
-		var newY = currentMiddleY - self.canvasArray[0].height / guardedZoom / 2;
+	var currentMiddleX = this.public.leftTopX + this.canvasArray[0].width / this.public.zoom / 2;
+	var currentMiddleY = this.public.leftTopY + this.canvasArray[0].height / this.public.zoom / 2;
 
-		if (guardedZoom == 1) {
-			newX = Math.round(newX);
-			newY = Math.round(newY);
-		}
+	var newX = currentMiddleX - this.canvasArray[0].width / zoomFactor / 2;
+	var newY = currentMiddleY - this.canvasArray[0].height / zoomFactor / 2;
 
-		self.applyViewTransform(guardedZoom, newX, newY);
-	});
+	if (zoomFactor == 1) {
+		newX = Math.round(newX);
+		newY = Math.round(newY);
+	}
+
+	this.applyViewTransform(zoomFactor, newX, newY);
 };
 
 Paint.prototype.absoluteZoomLayers = function absoluteZoomLayers (zoomFactor) {
