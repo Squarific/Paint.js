@@ -71,6 +71,8 @@
 	this.selectionTransform = null;
 	this.selectionWindowHandlers = null;
 	this._lastSelectionEventHandled = null;
+	this.touchGesture = null;
+	this.suppressTouchUntilAllUp = false;
 
 	// Drawings that have not yet finalized
 	// The server still has to write them to image
@@ -104,6 +106,8 @@
 Paint.prototype.MAX_RANDOM_COORDS = 1048576;
 Paint.prototype.FIX_CANVAS_PIXEL_SIZE = 0;
 Paint.prototype.PATH_PRECISION = 1000;
+Paint.prototype.MIN_ZOOM = 0.1;
+Paint.prototype.MAX_ZOOM = 10;
 Paint.prototype.MIN_PATH_WIDTH = 1.001;
 Paint.prototype.FILL_MAX_PIXELS = 500000;
 Paint.prototype.FILL_WARNING_THRESHOLD = 50000;
@@ -768,9 +772,10 @@ Paint.prototype.addCanvas = function addCanvas (container) {
 	effectC.addEventListener("mouseup", this.exectool.bind(this));
 	effectC.addEventListener("mouseleave", this.exectool.bind(this));
 
-	effectC.addEventListener("touchstart", this.exectool.bind(this));
-	effectC.addEventListener("touchmove", this.exectool.bind(this));
-	effectC.addEventListener("touchend", this.exectool.bind(this));
+	effectC.addEventListener("touchstart", this.exectool.bind(this), { passive: false });
+	effectC.addEventListener("touchmove", this.exectool.bind(this), { passive: false });
+	effectC.addEventListener("touchend", this.exectool.bind(this), { passive: false });
+	effectC.addEventListener("touchcancel", this.exectool.bind(this), { passive: false });
 	effectC.addEventListener("dblclick", function (event) {
 		if (this.current_tool !== "curve" || !this.curvePoints || !this.curvePoints.length) return;
 		event.preventDefault();
@@ -5075,6 +5080,17 @@ Paint.prototype.endUserPath = function endUserPath () {
 	});
 };
 
+Paint.prototype.cancelUserPath = function cancelUserPath () {
+	var lastPath = this.localUserPaths && this.localUserPaths[this.localUserPaths.length - 1];
+	if (!lastPath) return false;
+	this.removeUserPath(lastPath, false);
+	this.dispatchEvent({
+		type: "canceluserpath",
+		props: lastPath
+	});
+	return true;
+};
+
 Paint.prototype.removeUserPathPoint = function removeUserPathPoint (path, point) {
 	var removed = false;
 	for (var k = 0; k < path.points.length; k++) {
@@ -5178,8 +5194,209 @@ Paint.prototype.pickColorFromEvent = function pickColorFromEvent (event, snapsho
 	this.setColor(color.setAlpha(this.current_color.getAlpha()), deferSpectrum);
 };
 
+Paint.prototype.getActiveTouches = function getActiveTouches (event) {
+	var result = [];
+	if (!event) return result;
+	var list = null;
+	if (event.touches && typeof event.touches.length === "number") list = event.touches;
+	else if (event.changedTouches && typeof event.changedTouches.length === "number") list = event.changedTouches;
+	if (!list) return result;
+	for (var k = 0; k < list.length; k++) result.push(list[k]);
+	return result;
+};
+
+Paint.prototype.getTouchIdentifier = function getTouchIdentifier (touch, fallbackIndex) {
+	if (touch && (typeof touch.identifier === "number" || typeof touch.identifier === "string")) {
+		return touch.identifier;
+	}
+	return "index-" + fallbackIndex;
+};
+
+Paint.prototype.getTouchScreenPoint = function getTouchScreenPoint (touch) {
+	var canvas = this.effectsCanvas || (this.canvasArray && this.canvasArray[this.canvasArray.length - 1]);
+	var clientX = touch && typeof touch.clientX === "number" ? touch.clientX : 0;
+	var clientY = touch && typeof touch.clientY === "number" ? touch.clientY : 0;
+	var rect = canvas && typeof canvas.getBoundingClientRect === "function"
+		? canvas.getBoundingClientRect()
+		: { left: 0, top: 0 };
+	var point = [clientX - (rect.left || 0), clientY - (rect.top || 0)];
+	if (!canvas) return point;
+	return this.scaledCoords(point, { target: canvas });
+};
+
+Paint.prototype.getTouchMetrics = function getTouchMetrics (pointA, pointB) {
+	var dx = pointB[0] - pointA[0];
+	var dy = pointB[1] - pointA[1];
+	return {
+		midX: (pointA[0] + pointB[0]) / 2,
+		midY: (pointA[1] + pointB[1]) / 2,
+		distance: Math.sqrt(dx * dx + dy * dy)
+	};
+};
+
+Paint.prototype.beginTouchGesture = function beginTouchGesture (pointA, pointB) {
+	if (!this.touchGesture) this.touchGesture = {};
+	var gesture = this.touchGesture;
+	var metrics = this.getTouchMetrics(pointA, pointB);
+	var view = this.public;
+	gesture.startZoom = view.zoom;
+	gesture.startDistance = metrics.distance;
+	gesture.anchorWorldX = view.leftTopX + (metrics.midX / view.zoom);
+	gesture.anchorWorldY = view.leftTopY + (metrics.midY / view.zoom);
+	gesture.lastZoom = view.zoom;
+	gesture.lastLeftTopX = view.leftTopX;
+	gesture.lastLeftTopY = view.leftTopY;
+	return gesture;
+};
+
+Paint.prototype.updateTouchGesture = function updateTouchGesture (pointA, pointB) {
+	var gesture = this.touchGesture;
+	if (!gesture || !(gesture.startDistance > 0)) return false;
+	var metrics = this.getTouchMetrics(pointA, pointB);
+	var scale = metrics.distance / gesture.startDistance;
+	if (!isFinite(scale) || scale <= 0) scale = 1;
+	var zoom = this.clampZoom(gesture.startZoom * scale);
+	var leftTopX = gesture.anchorWorldX - (metrics.midX / zoom);
+	var leftTopY = gesture.anchorWorldY - (metrics.midY / zoom);
+	if (!isFinite(leftTopX) || !isFinite(leftTopY)) return false;
+	if (zoom === gesture.lastZoom &&
+		leftTopX === gesture.lastLeftTopX &&
+		leftTopY === gesture.lastLeftTopY) {
+		return false;
+	}
+	gesture.lastZoom = zoom;
+	gesture.lastLeftTopX = leftTopX;
+	gesture.lastLeftTopY = leftTopY;
+	this.applyViewTransform(zoom, leftTopX, leftTopY);
+	return true;
+};
+
+Paint.prototype.endTouchGesture = function endTouchGesture () {
+	this.touchGesture = null;
+};
+
+Paint.prototype.getGestureTouchPair = function getGestureTouchPair (touches, gesture) {
+	if (!gesture || !gesture.touchIds) return null;
+	var first = null;
+	var second = null;
+	for (var k = 0; k < touches.length; k++) {
+		var id = this.getTouchIdentifier(touches[k], k);
+		if (id === gesture.touchIds[0]) first = touches[k];
+		else if (id === gesture.touchIds[1]) second = touches[k];
+	}
+	if (!first || !second) return null;
+	return [this.getTouchScreenPoint(first), this.getTouchScreenPoint(second)];
+};
+
+Paint.prototype.handleTouchGestureEvent = function handleTouchGestureEvent (event) {
+	if (!event || typeof event !== "object" || typeof event.type !== "string" || event.type.indexOf("touch") !== 0) {
+		return false;
+	}
+	var touches = this.getActiveTouches(event);
+	if (event.type === "touchstart") {
+		if (touches.length >= 2) {
+			this.suppressTouchUntilAllUp = false;
+			if (!this.touchGesture) {
+				this.cancelActiveTouchInteraction();
+				var first = touches[0];
+				var second = touches[1];
+				this.touchGesture = {
+					touchIds: [
+						this.getTouchIdentifier(first, 0),
+						this.getTouchIdentifier(second, 1)
+					]
+				};
+				this.beginTouchGesture(this.getTouchScreenPoint(first), this.getTouchScreenPoint(second));
+			}
+			return true;
+		}
+		if (this.suppressTouchUntilAllUp) this.suppressTouchUntilAllUp = false;
+		return false;
+	}
+	if (event.type === "touchmove") {
+		if (this.touchGesture) {
+			var touchPair = this.getGestureTouchPair(touches, this.touchGesture);
+			if (touchPair) this.updateTouchGesture(touchPair[0], touchPair[1]);
+			return true;
+		}
+		return this.suppressTouchUntilAllUp;
+	}
+	if (event.type === "touchend") {
+		if (this.touchGesture) {
+			if (touches.length < 2 || !this.getGestureTouchPair(touches, this.touchGesture)) {
+				this.endTouchGesture();
+				this.suppressTouchUntilAllUp = touches.length > 0;
+			}
+			return true;
+		}
+		if (this.suppressTouchUntilAllUp) {
+			if (touches.length === 0) this.suppressTouchUntilAllUp = false;
+			return true;
+		}
+		return false;
+	}
+	if (event.type === "touchcancel") {
+		this.endTouchGesture();
+		this.suppressTouchUntilAllUp = touches.length > 0;
+		this.cancelActiveTouchInteraction();
+		return true;
+	}
+	return false;
+};
+
+Paint.prototype.cancelActiveTouchInteraction = function cancelActiveTouchInteraction () {
+	var hadDrawing = !!this._drawingActive;
+	if (this.brushing) {
+		this.cancelUserPath();
+		this.brushing = false;
+		delete this.lastMovePoint;
+		delete this.lockcolor;
+	}
+	if (this.blendState) {
+		this.blendState.colorSnapshot = null;
+		delete this.blendState;
+	}
+	if (this.sprayState) {
+		if (this.sprayState.timer && typeof clearInterval === "function") {
+			clearInterval(this.sprayState.timer);
+		}
+		delete this.sprayState;
+	}
+	delete this.lastLinePoint;
+	if (this.curvePoints && typeof this.cancelCurveTool === "function") this.cancelCurveTool();
+	delete this.lastGrabCoords;
+	delete this.lastZoomPoint;
+	delete this.lastZoomPointDelta;
+	delete this.lastZoomStart;
+	delete this.lastZoomDragged;
+	delete this.lastTargetZoomPoint;
+	if (this.selectionCreate && typeof this.cancelSelectionCreate === "function") {
+		this.cancelSelectionCreate();
+	}
+	if (this.selectionTransform && typeof this.cancelSelectionTransform === "function") {
+		this.cancelSelectionTransform();
+	}
+	if (this.effectsCanvasCtx && this.effectsCanvas) {
+		this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
+	}
+	if (this.current_tool === "select" && typeof this.renderSelectionScene === "function") {
+		this.renderSelectionScene();
+	}
+	if (hadDrawing || this._drawingActive) {
+		delete this._drawingActive;
+		this.dispatchEvent({ type: "stopdrawing" });
+	}
+};
+
 // User interaction on the canvas
 Paint.prototype.exectool = function exectool (event) {
+	if (event && typeof event === "object" && typeof event.type === "string" && event.type.indexOf("touch") === 0) {
+		if (this.handleTouchGestureEvent(event)) {
+			if (typeof event.preventDefault === "function") event.preventDefault();
+			return;
+		}
+	}
+
 	// Don't do the default stuff
 	if (event && typeof event.preventDefault == "function")
 		event.preventDefault();
@@ -5703,9 +5920,33 @@ Paint.prototype.zoom = function zoom (zoomFactor) {
 	this.zoomAbsolute(this.public.zoom * zoomFactor);
 };
 
+Paint.prototype.clampZoom = function clampZoom (zoomFactor) {
+	zoomFactor = Number(zoomFactor);
+	if (!isFinite(zoomFactor)) zoomFactor = 1;
+	if ((zoomFactor > 0.98) && (zoomFactor < 1.02)) zoomFactor = 1;
+	var minZoom = typeof this.MIN_ZOOM === "number" ? this.MIN_ZOOM : 0.1;
+	var maxZoom = typeof this.MAX_ZOOM === "number" ? this.MAX_ZOOM : 10;
+	if (zoomFactor < minZoom) zoomFactor = minZoom;
+	if (zoomFactor > maxZoom) zoomFactor = maxZoom;
+	return zoomFactor;
+};
+
+Paint.prototype.applyViewTransform = function applyViewTransform (zoomFactor, leftTopX, leftTopY) {
+	this.absoluteZoomLayers(zoomFactor);
+
+	this.goto(leftTopX, leftTopY);
+
+	if (this.current_tool === "select") this.refreshSelectionOverlay();
+	else if (this.effectsCanvasCtx && this.effectsCanvas) {
+		this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
+	}
+	this.redrawPaths();
+	this.redrawFrames();
+	this.dispatchSelectionChange();
+};
+
 Paint.prototype.zoomToPoint = function zoomToPoint(zoomFactor, pointX, pointY){
-	if((zoomFactor>0.98)&&(zoomFactor<1.02)) zoomFactor=1;
-	if (zoomFactor < 0.1) zoomFactor = 0.1;
+	zoomFactor = this.clampZoom(zoomFactor);
 	
 	pointX = this.public.leftTopX + (pointX / this.public.zoom);
 	pointY = this.public.leftTopY + (pointY / this.public.zoom);
@@ -5721,20 +5962,11 @@ Paint.prototype.zoomToPoint = function zoomToPoint(zoomFactor, pointX, pointY){
 		newY=Math.round(newY)
 	}
 	
-	this.absoluteZoomLayers(zoomFactor);
-
-	this.goto(newX, newY);
-
-	if (this.current_tool === "select") this.refreshSelectionOverlay();
-	else this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
-	this.redrawPaths();
-	this.redrawFrames();
-	this.dispatchSelectionChange();
+	this.applyViewTransform(zoomFactor, newX, newY);
 }
 
 Paint.prototype.zoomAbsolute = function zoomAbsolute (zoomFactor) {
-	if((zoomFactor>0.98)&&(zoomFactor<1.02)) zoomFactor=1;
-	if (zoomFactor < 0.1) zoomFactor = 0.1;
+	zoomFactor = this.clampZoom(zoomFactor);
 	
 	var currentMiddleX = this.public.leftTopX + this.canvasArray[0].width / this.public.zoom / 2;
 	var currentMiddleY = this.public.leftTopY + this.canvasArray[0].height / this.public.zoom / 2;
@@ -5747,15 +5979,7 @@ Paint.prototype.zoomAbsolute = function zoomAbsolute (zoomFactor) {
 		newY=Math.round(newY)
 	}
 
-	this.absoluteZoomLayers(zoomFactor);
-
-	this.goto(newX, newY);
-
-	if (this.current_tool === "select") this.refreshSelectionOverlay();
-	else this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
-	this.redrawPaths();
-	this.redrawFrames();
-	this.dispatchSelectionChange();
+	this.applyViewTransform(zoomFactor, newX, newY);
 };
 
 Paint.prototype.absoluteZoomLayers = function absoluteZoomLayers (zoomFactor) {
