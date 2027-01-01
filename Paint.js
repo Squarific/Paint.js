@@ -662,9 +662,9 @@ Paint.prototype.createLayerState = function createLayerState (def) {
 		state.background.requestChunk(cx, cy);
 	};
 
-	state.public.beforeUnloadChunk = function beforeUnloadChunk (cx, cy) {
-		if ((state.public.canBeUnloaded(cx, cy) || (state.public.chunks[cx] && state.public.chunks[cx][cy] == "empty")) &&
-		   (state.background.canBeUnloaded(cx, cy) || (state.background.chunks[cx] && state.background.chunks[cx][cy] == "empty"))) {
+	state.public.beforeUnloadChunk = function beforeUnloadChunk (cx, cy, ignoreAge) {
+		if ((state.public.canBeUnloaded(cx, cy, ignoreAge) || (state.public.chunks[cx] && state.public.chunks[cx][cy] == "empty")) &&
+		   (state.background.canBeUnloaded(cx, cy, ignoreAge) || (state.background.chunks[cx] && state.background.chunks[cx][cy] == "empty"))) {
 			state.background.chunks[cx][cy] = null;
 			delete state.background.chunks[cx][cy];
 			state.public.chunks[cx][cy] = null;
@@ -1232,13 +1232,15 @@ Paint.prototype.goto = function goto (worldX, worldY) {
 	if (worldX !== worldX) console.warn("worldX was NaN");
 	if (worldY !== worldY) console.warn("worldY was NaN");
 
-	// Move all layers to the same position
+	// Move all layers to the same position. Hidden layers only need their
+	// coordinates updated; they redraw once when shown again.
 	for (var layerIndex = 0; layerIndex < this.layerOrder.length; layerIndex++) {
 		var state = this.layerStates[this.layerOrder[layerIndex]];
 		if (!state) continue;
-		state.background.goto(worldX, worldY);
-		state.local.goto(worldX, worldY);
-		state.public.goto(worldX, worldY);
+		var skipRedraw = !!this.hiddenLayers[state.id];
+		state.background.goto(worldX, worldY, skipRedraw);
+		state.local.goto(worldX, worldY, skipRedraw);
+		state.public.goto(worldX, worldY, skipRedraw);
 	}
 
 	for (var k = 0; k < this.canvasArray.length; k++) {
@@ -5760,9 +5762,10 @@ Paint.prototype.absoluteZoomLayers = function absoluteZoomLayers (zoomFactor) {
 	for (var k = 0; k < this.layerOrder.length; k++) {
 		var state = this.layerStates[this.layerOrder[k]];
 		if (!state) continue;
-		state.public.absoluteZoom(zoomFactor);
-		state.background.absoluteZoom(zoomFactor);
-		state.local.absoluteZoom(zoomFactor);
+		var skipRedraw = !!this.hiddenLayers[state.id];
+		state.public.absoluteZoom(zoomFactor, undefined, undefined, skipRedraw);
+		state.background.absoluteZoom(zoomFactor, undefined, undefined, skipRedraw);
+		state.local.absoluteZoom(zoomFactor, undefined, undefined, skipRedraw);
 	}
 };
 

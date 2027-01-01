@@ -228,21 +228,21 @@ TiledCanvas.prototype.drawToCanvas = function drawToCanvas (canvas, from, to) {
 	}
 };
 
-TiledCanvas.prototype.goto = function goto (x, y) {
+TiledCanvas.prototype.goto = function goto (x, y, skipRedraw) {
     this.leftTopX = x;
     this.leftTopY = y;
-    this.redrawOnce();
+    if (!skipRedraw) this.redrawOnce();
 };
 
 TiledCanvas.prototype.relativeZoom = function relativeZoom (zoom, pointX, pointY) {
     this.absoluteZoom(this.zoom * zoom, pointX, pointY);
 };
 
-TiledCanvas.prototype.absoluteZoom = function absoluteZoom (zoom, pointX, pointY) {	
+TiledCanvas.prototype.absoluteZoom = function absoluteZoom (zoom, pointX, pointY, skipRedraw) {
 	if (typeof pointX !== "number" || typeof pointY !== "number") {
 		this.zoom = zoom;
 		this.reinitializeImageSmoothing();
-		this.redrawOnce();
+		if (!skipRedraw) this.redrawOnce();
 		return;
 	}
 	
@@ -257,7 +257,7 @@ TiledCanvas.prototype.absoluteZoom = function absoluteZoom (zoom, pointX, pointY
 	
 	this.zoom = zoom;
 	this.reinitializeImageSmoothing();
-	this.goto(newX, newY);
+	this.goto(newX, newY, skipRedraw);
 };
 
 TiledCanvas.prototype.reinitializeImageSmoothing = function reinitializeImageSmoothing () {
@@ -337,13 +337,41 @@ TiledCanvas.prototype.beforeUnloadChunk = function beforeUnloadChunk () { return
 	Only removes chunk if we are over the limit
 */
 TiledCanvas.prototype.garbageCollect = function garbageCollect () {
-	if (this.chunkCount() > this.settings.maxLoadedChunks) {
-		for (var x in this.chunks) {
-			for (var y in this.chunks[x]) {
-				if (this.canBeUnloaded(x, y) && this.beforeUnloadChunk(x, y)) {
-					this.chunks[x][y] = null;
-					delete this.chunks[x][y];
-				}
+	var maxLoaded = this.settings.maxLoadedChunks;
+	if (this.chunkCount() <= maxLoaded) return;
+
+	for (var x in this.chunks) {
+		for (var y in this.chunks[x]) {
+			if (this.canBeUnloaded(x, y) && this.beforeUnloadChunk(x, y)) {
+				this.chunks[x][y] = null;
+				delete this.chunks[x][y];
+				if (this.chunks[x] && Object.keys(this.chunks[x]).length === 0) delete this.chunks[x];
+			}
+		}
+	}
+
+	// Hard cap: recently viewed off-screen chunks should not let RAM grow
+	// without bound when panning quickly. Evict the oldest ones, but never
+	// discard chunks that have local edits waiting to be finalized.
+	if (this.chunkCount() <= maxLoaded) return;
+	var candidates = [];
+	for (var cx in this.chunks) {
+		for (var cy in this.chunks[cx]) {
+			var chunk = this.chunks[cx][cy];
+			if (!chunk || chunk === "empty" || chunk.hasBeenDrawnOn) continue;
+			var numX = Number(cx), numY = Number(cy);
+			if (isNaN(numX) || isNaN(numY) || this.isInView(numX, numY)) continue;
+			candidates.push({ x: cx, y: cy, lastDrawn: chunk.lastDrawn || 0 });
+		}
+	}
+	candidates.sort(function (a, b) { return a.lastDrawn - b.lastDrawn; });
+	for (var k = 0; k < candidates.length && this.chunkCount() > maxLoaded; k++) {
+		var candidate = candidates[k];
+		if (this.beforeUnloadChunk(candidate.x, candidate.y, true)) {
+			if (this.chunks[candidate.x]) {
+				this.chunks[candidate.x][candidate.y] = null;
+				delete this.chunks[candidate.x][candidate.y];
+				if (Object.keys(this.chunks[candidate.x]).length === 0) delete this.chunks[candidate.x];
 			}
 		}
 	}
@@ -373,12 +401,12 @@ TiledCanvas.prototype.isInView = function isInView (cx, cy) {
 	       cy >= minY && cy <= maxY;
 };
 
-TiledCanvas.prototype.canBeUnloaded = function canBeUnloaded (cx, cy) {
+TiledCanvas.prototype.canBeUnloaded = function canBeUnloaded (cx, cy, ignoreAge) {
 	return this.chunks[cx] &&
 	       this.chunks[cx][cy] &&
-	       Date.now() - (this.chunks[cx][cy].lastDrawn || 0) > this.MIN_INACTIVE_UNLOAD_TIME &&
+	       (ignoreAge || Date.now() - (this.chunks[cx][cy].lastDrawn || 0) > this.MIN_INACTIVE_UNLOAD_TIME) &&
 	       !this.chunks[cx][cy].hasBeenDrawnOn &&
-		   !this.isInView(cx, cy);
+		   !this.isInView(Number(cx), Number(cy));
 };
 
 TiledCanvas.prototype.setUserChunk = function setUserChunk (chunkX, chunkY, image) {
@@ -412,6 +440,7 @@ TiledCanvas.prototype.setUserChunk = function setUserChunk (chunkX, chunkY, imag
     this.redrawOnce();
 
     delete this.requestChunkCallbackList[chunkX][chunkY];
+    this.garbageCollect();
 };
 
 TiledCanvas.prototype.copyArray = function copyArray (arr) {
