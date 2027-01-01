@@ -18,6 +18,9 @@
 	this.gradientStyle = this.normalizeGradientStyle(this.settings.gradientStyle);
 	this.fillTolerance = this.normalizeFillTolerance(this.settings.fillTolerance);
 	this.fillContiguous = this.settings.fillContiguous !== false;
+	this.symmetryMode = this.normalizeSymmetryMode(this.settings.symmetryMode);
+	this.symmetryFolds = this.normalizeSymmetryFolds(this.settings.symmetryFolds);
+	this.symmetryCenter = this.normalizeSymmetryCenter(this.settings.symmetryCenter);
 	
 	this.frames = []; // The frames that will be displayed
 	// Contains objects of the form: {leftTop: [0,0], width: 500, height: 100, shift: 200, opacity: 0.4}
@@ -37,6 +40,10 @@
 	];
 
 	this.addCanvas(container);
+	this.symmetryCanvas = this.createCanvas("symmetry");
+	this.symmetryCanvas.style.pointerEvents = "none";
+	container.appendChild(this.symmetryCanvas);
+	this.symmetryContext = this.symmetryCanvas.getContext("2d");
 	this.resize();
 
 	this.controlContainer = container.appendChild(document.createElement("div"));
@@ -57,6 +64,7 @@
 	this.syncTextFormatControls();
 	this.syncShapeControls();
 	this.syncGradientFillControls();
+	this.syncSymmetryControls();
 
 	this.addCoordDom(container);
 	if (this.settings.showGrid) this.setGridVisible(true);
@@ -154,6 +162,9 @@ Paint.prototype.defaultSettings = {
 	gradientStyle: "fade-out",
 	fillTolerance: 0,
 	fillContiguous: true,
+	symmetryMode: "off",
+	symmetryFolds: 6,
+	symmetryCenter: null,
 	showGrid: false,
 	gridSize: 50,
 	gridColor: "rgba(0, 0, 0, 0.25)",
@@ -678,6 +689,234 @@ Paint.prototype.setFillContiguous = function setFillContiguous (value) {
 	this.syncGradientFillControls();
 	this.dispatchEvent({ type: "fillchange", tolerance: this.fillTolerance, contiguous: this.fillContiguous });
 	return this.fillContiguous;
+};
+
+Paint.prototype.normalizeSymmetryMode = function normalizeSymmetryMode (value) {
+	if (value === "vertical" || value === "horizontal" || value === "quad" || value === "radial") return value;
+	return "off";
+};
+
+Paint.prototype.normalizeSymmetryFolds = function normalizeSymmetryFolds (value) {
+	var folds = parseInt(value, 10);
+	if (!isFinite(folds)) folds = 6;
+	if (folds < 2) folds = 2;
+	if (folds > 12) folds = 12;
+	return folds;
+};
+
+Paint.prototype.normalizeSymmetryCenter = function normalizeSymmetryCenter (value) {
+	if (!Array.isArray(value) || value.length < 2) return null;
+	var x = Number(value[0]), y = Number(value[1]);
+	if (!isFinite(x) || !isFinite(y) || Math.abs(x) > 1000000000 || Math.abs(y) > 1000000000) return null;
+	return [x, y];
+};
+
+Paint.prototype.syncSymmetryControls = function syncSymmetryControls () {
+	var controls = this.controls && this.controls.byName;
+	if (!controls) return;
+	var modeControl = controls["symmetry-mode"];
+	if (modeControl && modeControl.input) modeControl.input.value = this.symmetryMode;
+	var foldsControl = controls["symmetry-folds"];
+	if (foldsControl && foldsControl.input) foldsControl.input.value = this.symmetryFolds;
+	if (foldsControl && foldsControl.integerOutput) {
+		foldsControl.integerOutput.textContent = String(this.symmetryMode === "radial" ? this.symmetryFolds : 0);
+	}
+};
+
+Paint.prototype.getSymmetryCenter = function getSymmetryCenter () {
+	if (this.symmetryCenter) return [this.symmetryCenter[0], this.symmetryCenter[1]];
+	var view = this.local;
+	var canvas = this.effectsCanvas;
+	var width = canvas && canvas.width ? canvas.width : 800;
+	var height = canvas && canvas.height ? canvas.height : 600;
+	return [
+		view.leftTopX + (width / 2) / view.zoom,
+		view.leftTopY + (height / 2) / view.zoom
+	];
+};
+
+Paint.prototype.setSymmetryMode = function setSymmetryMode (mode) {
+	this.symmetryMode = this.normalizeSymmetryMode(mode);
+	this.settings.symmetryMode = this.symmetryMode;
+	if (this.symmetryMode !== "off" && !this.symmetryCenter) this.symmetryCenter = this.getSymmetryCenter();
+	this.syncSymmetryControls();
+	this.redrawSymmetryGuides();
+	this.dispatchEvent({ type: "symmetrychange", mode: this.symmetryMode, folds: this.symmetryFolds, center: this.getSymmetryCenter() });
+	return this.symmetryMode;
+};
+
+Paint.prototype.setSymmetryFolds = function setSymmetryFolds (folds) {
+	this.symmetryFolds = this.normalizeSymmetryFolds(folds);
+	this.settings.symmetryFolds = this.symmetryFolds;
+	this.syncSymmetryControls();
+	this.redrawSymmetryGuides();
+	this.dispatchEvent({ type: "symmetrychange", mode: this.symmetryMode, folds: this.symmetryFolds, center: this.getSymmetryCenter() });
+	return this.symmetryFolds;
+};
+
+Paint.prototype.setSymmetryCenter = function setSymmetryCenter (x, y) {
+	var center = this.normalizeSymmetryCenter([x, y]);
+	if (!center) return false;
+	this.symmetryCenter = center;
+	this.settings.symmetryCenter = [center[0], center[1]];
+	this.redrawSymmetryGuides();
+	this.dispatchEvent({ type: "symmetrychange", mode: this.symmetryMode, folds: this.symmetryFolds, center: this.getSymmetryCenter() });
+	return true;
+};
+
+Paint.prototype.recenterSymmetry = function recenterSymmetry () {
+	var view = this.local;
+	var canvas = this.effectsCanvas;
+	var width = canvas && canvas.width ? canvas.width : 800;
+	var height = canvas && canvas.height ? canvas.height : 600;
+	return this.setSymmetryCenter(
+		view.leftTopX + (width / 2) / view.zoom,
+		view.leftTopY + (height / 2) / view.zoom
+	);
+};
+
+Paint.prototype.getActiveSymmetry = function getActiveSymmetry () {
+	if (this.symmetryMode === "off") return null;
+	var center = this.getSymmetryCenter();
+	return {
+		mode: this.symmetryMode,
+		folds: this.symmetryFolds,
+		x: center[0],
+		y: center[1]
+	};
+};
+
+Paint.prototype.getSymmetryMatrices = function getSymmetryMatrices (symmetry) {
+	if (!symmetry || typeof symmetry !== "object") return [[1, 0, 0, 1, 0, 0]];
+	var mode = symmetry.mode;
+	var cx = Number(symmetry.x);
+	var cy = Number(symmetry.y);
+	if (!isFinite(cx) || !isFinite(cy) || mode === "off") return [[1, 0, 0, 1, 0, 0]];
+	if (mode === "vertical") return [[1, 0, 0, 1, 0, 0], [-1, 0, 0, 1, 2 * cx, 0]];
+	if (mode === "horizontal") return [[1, 0, 0, 1, 0, 0], [1, 0, 0, -1, 0, 2 * cy]];
+	if (mode === "quad") {
+		return [
+			[1, 0, 0, 1, 0, 0],
+			[-1, 0, 0, 1, 2 * cx, 0],
+			[1, 0, 0, -1, 0, 2 * cy],
+			[-1, 0, 0, -1, 2 * cx, 2 * cy]
+		];
+	}
+	if (mode === "radial") {
+		var folds = this.normalizeSymmetryFolds(symmetry.folds);
+		var matrices = [];
+		for (var k = 0; k < folds; k++) {
+			if (k === 0) { matrices.push([1, 0, 0, 1, 0, 0]); continue; }
+			var angle = (Math.PI * 2 * k) / folds;
+			var cos = Math.cos(angle), sin = Math.sin(angle);
+			matrices.push([
+				cos, sin, -sin, cos,
+				cx - cos * cx + sin * cy,
+				cy - sin * cx - cos * cy
+			]);
+		}
+		return matrices;
+	}
+	return [[1, 0, 0, 1, 0, 0]];
+};
+
+Paint.prototype.transformSymmetryPoint = function transformSymmetryPoint (matrix, x, y) {
+	return [
+		matrix[0] * x + matrix[2] * y + matrix[4],
+		matrix[1] * x + matrix[3] * y + matrix[5]
+	];
+};
+
+Paint.prototype.getSymmetryDrawingCopies = function getSymmetryDrawingCopies (drawing) {
+	if (!drawing || !drawing.symmetry) return [drawing];
+	var matrices = this.getSymmetryMatrices(drawing.symmetry);
+	if (!matrices || matrices.length <= 1) return [drawing];
+	var copies = [];
+	for (var k = 0; k < matrices.length; k++) {
+		var m = matrices[k];
+		var copy = {};
+		for (var key in drawing) {
+			if (Object.prototype.hasOwnProperty.call(drawing, key)) copy[key] = drawing[key];
+		}
+		copy.symmetry = null;
+		if (k === 0) {
+			copies.push(copy);
+			continue;
+		}
+		if (drawing.type === "line") {
+			var p1 = this.transformSymmetryPoint(m, drawing.x, drawing.y);
+			var p2 = this.transformSymmetryPoint(m, drawing.x1, drawing.y1);
+			copy.x = p1[0]; copy.y = p1[1]; copy.x1 = p2[0]; copy.y1 = p2[1];
+		} else if (drawing.type === "shape" && Array.isArray(drawing.points)) {
+			copy.points = drawing.points.map(function (point) {
+				return this.transformSymmetryPoint(m, point[0], point[1]);
+			}.bind(this));
+		} else if (drawing.type === "gradient" && drawing.bounds) {
+			var g1 = this.transformSymmetryPoint(m, drawing.x1, drawing.y1);
+			var g2 = this.transformSymmetryPoint(m, drawing.x2, drawing.y2);
+			copy.x1 = g1[0]; copy.y1 = g1[1]; copy.x2 = g2[0]; copy.y2 = g2[1];
+			var c1 = this.transformSymmetryPoint(m, drawing.bounds.x, drawing.bounds.y);
+			var c2 = this.transformSymmetryPoint(m, drawing.bounds.x + drawing.bounds.width, drawing.bounds.y + drawing.bounds.height);
+			copy.bounds = {
+				x: Math.min(c1[0], c2[0]),
+				y: Math.min(c1[1], c2[1]),
+				width: Math.abs(c2[0] - c1[0]),
+				height: Math.abs(c2[1] - c1[1])
+			};
+		} else if (drawing.type === "text") {
+			var tp = this.transformSymmetryPoint(m, drawing.x, drawing.y);
+			copy.x = tp[0]; copy.y = tp[1];
+		} else if (drawing.type === "path" && Array.isArray(drawing.points)) {
+			copy.points = drawing.points.map(function (point) {
+				var transformed = this.transformSymmetryPoint(m, point[0], point[1]);
+				if (point.length > 2) transformed.push(point[2]);
+				return transformed;
+			}.bind(this));
+		} else {
+			continue;
+		}
+		copies.push(copy);
+	}
+	return copies;
+};
+
+Paint.prototype.redrawSymmetryGuides = function redrawSymmetryGuides () {
+	if (!this.symmetryCanvas || !this.symmetryContext) return;
+	var ctx = this.symmetryContext;
+	ctx.clearRect(0, 0, this.symmetryCanvas.width, this.symmetryCanvas.height);
+	if (this.symmetryMode === "off") return;
+	var symmetry = this.getActiveSymmetry();
+	if (!symmetry) return;
+	var view = this.local;
+	var sx = (symmetry.x - view.leftTopX) * view.zoom;
+	var sy = (symmetry.y - view.leftTopY) * view.zoom;
+	var width = this.symmetryCanvas.width;
+	var height = this.symmetryCanvas.height;
+	ctx.save();
+	ctx.strokeStyle = "rgba(64, 156, 255, 0.75)";
+	ctx.lineWidth = 1;
+	ctx.setLineDash([6, 5]);
+	if (this.symmetryMode === "vertical" || this.symmetryMode === "quad") {
+		ctx.beginPath(); ctx.moveTo(sx, 0); ctx.lineTo(sx, height); ctx.stroke();
+	}
+	if (this.symmetryMode === "horizontal" || this.symmetryMode === "quad") {
+		ctx.beginPath(); ctx.moveTo(0, sy); ctx.lineTo(width, sy); ctx.stroke();
+	}
+	if (this.symmetryMode === "radial") {
+		var folds = this.normalizeSymmetryFolds(this.symmetryFolds);
+		var length = Math.sqrt(width * width + height * height);
+		for (var k = 0; k < folds; k++) {
+			var angle = Math.PI * k / folds;
+			var dx = Math.cos(angle) * length;
+			var dy = Math.sin(angle) * length;
+			ctx.beginPath(); ctx.moveTo(sx - dx, sy - dy); ctx.lineTo(sx + dx, sy + dy); ctx.stroke();
+		}
+	}
+	ctx.beginPath();
+	ctx.arc(sx, sy, 4, 0, Math.PI * 2);
+	ctx.fillStyle = "rgba(64, 156, 255, 0.9)";
+	ctx.fill();
+	ctx.restore();
 };
 
 Paint.prototype.getGradientBounds = function getGradientBounds () {
@@ -1807,6 +2046,7 @@ Paint.prototype.goto = function goto (worldX, worldY) {
 	this.redrawFrames();
 	if (this.current_tool === "select") this.refreshSelectionOverlay();
 	this.redrawGrid();
+	this.redrawSymmetryGuides();
 	this.dispatchEvent({
 		type: "move",
 		leftTopX: worldX,
@@ -1930,6 +2170,11 @@ Paint.prototype.resize = function resize () {
 		this.canvasArray[cKey].width = this.canvasArray[cKey].offsetWidth;
 		this.canvasArray[cKey].height = this.canvasArray[cKey].offsetHeight;
 	}
+	if (this.symmetryCanvas && this.effectsCanvas) {
+		this.symmetryCanvas.width = this.effectsCanvas.width;
+		this.symmetryCanvas.height = this.effectsCanvas.height;
+	}
+	this.redrawSymmetryGuides();
 	this.forEachTiledCanvas(function (tiledCanvas) {
 		tiledCanvas.reinitializeImageSmoothing();
 	});
@@ -5344,6 +5589,14 @@ Paint.prototype.drawPathTiledCanvas = function drawPathTiledCanvas (path, ctx, t
 Paint.prototype.drawPath = function drawPath (path, ctx, tiledCanvas) {
 	var ctx = ctx || this.pathContext;
 	if (!path.points || !path.points[0]) return;
+	if (path.symmetry) {
+		var symmetricCopies = this.getSymmetryDrawingCopies(path);
+		for (var sc = 0; sc < symmetricCopies.length; sc++) {
+			symmetricCopies[sc].symmetry = null;
+			this.drawPath(symmetricCopies[sc], ctx, tiledCanvas);
+		}
+		return;
+	}
 
 	if (tiledCanvas) {
 		this.drawPathTiledCanvas(path, ctx, tiledCanvas);
@@ -5659,6 +5912,10 @@ Paint.prototype.removePathPoint = function removePathPoint (id, point) {
 Paint.prototype.addUserDrawing = function addUserDrawing (drawing) {
 	if (!this.isActiveLayerVisible()) return;
 	drawing.layer = this.activeLayerId;
+	if (!drawing.symmetry && this.symmetryMode !== "off" &&
+	    (drawing.type === "line" || drawing.type === "shape" || drawing.type === "gradient" || drawing.type === "text")) {
+		drawing.symmetry = this.getActiveSymmetry();
+	}
 	if (drawing.type !== "move" && typeof drawing.clip === "undefined") {
 		var selectionClip = this.getSelectionClip();
 		if (selectionClip) drawing.clip = selectionClip;
@@ -5685,6 +5942,7 @@ Paint.prototype.addUserPath = function addUserPath (captype, erase) {
 		layer: this.activeLayerId,
 		erase: erase
 	};
+	if (this.symmetryMode !== "off") path.symmetry = this.getActiveSymmetry();
 	var selectionClip = this.getSelectionClip();
 	if (selectionClip) path.clip = selectionClip;
 	this.localUserPaths.push(path);
@@ -5819,12 +6077,16 @@ Paint.prototype.drawDrawing = function drawDrawing (layer, drawing) {
 		return;
 	}
 
-	if (typeof this.drawFunctions[drawing.type] == "function")
-		this.drawFunctions[drawing.type].call(this, target.context, drawing, target);
-	else if (drawing.points)
-		this.drawFunctions.path.call(this, target.context, drawing, target);
-	else
-		console.error("Unkown drawing", drawing);
+	var copies = drawing.symmetry ? this.getSymmetryDrawingCopies(drawing) : [drawing];
+	for (var c = 0; c < copies.length; c++) {
+		var drawingCopy = copies[c];
+		if (typeof this.drawFunctions[drawingCopy.type] == "function")
+			this.drawFunctions[drawingCopy.type].call(this, target.context, drawingCopy, target);
+		else if (drawingCopy.points)
+			this.drawFunctions.path.call(this, target.context, drawingCopy, target);
+		else
+			console.error("Unkown drawing", drawingCopy);
+	}
 
 	target.redrawOnce();
 };
@@ -6621,6 +6883,38 @@ Paint.prototype.createControlArray = function createControlArray () {
 		],
 		value: this.fillContiguous ? "contiguous" : "all",
 		action: this.setFillContiguous.bind(this)
+	}, {
+		name: "symmetry-mode",
+		type: "select",
+		text: "Symmetry",
+		title: "Live symmetry guides and mirrored drawing",
+		options: [
+			{ value: "off", label: "Off" },
+			{ value: "vertical", label: "Vertical" },
+			{ value: "horizontal", label: "Horizontal" },
+			{ value: "quad", label: "Quad" },
+			{ value: "radial", label: "Radial" }
+		],
+		value: this.symmetryMode,
+		action: this.setSymmetryMode.bind(this)
+	}, {
+		name: "symmetry-folds",
+		type: "integer",
+		classAppend: "symmetry-folds ",
+		range: true,
+		text: "Folds",
+		min: 2,
+		max: 12,
+		value: this.symmetryFolds,
+		title: "Radial symmetry folds",
+		action: this.setSymmetryFolds.bind(this)
+	}, {
+		name: "symmetry-center",
+		type: "button",
+		classAppend: "symmetry-center-button ",
+		text: "Center",
+		title: "Recenter symmetry guides at the current view",
+		action: this.recenterSymmetry.bind(this)
 	}, {
 		name: "zoom-in",
 		type: "button",
