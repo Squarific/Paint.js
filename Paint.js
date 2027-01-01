@@ -14,6 +14,10 @@
 	this.textItalic = !!this.settings.textItalic;
 	this.shapeKind = this.normalizeShapeKind(this.settings.shapeKind);
 	this.shapeMode = this.normalizeShapeMode(this.settings.shapeMode);
+	this.gradientKind = this.normalizeGradientKind(this.settings.gradientKind);
+	this.gradientStyle = this.normalizeGradientStyle(this.settings.gradientStyle);
+	this.fillTolerance = this.normalizeFillTolerance(this.settings.fillTolerance);
+	this.fillContiguous = this.settings.fillContiguous !== false;
 	
 	this.frames = []; // The frames that will be displayed
 	// Contains objects of the form: {leftTop: [0,0], width: 500, height: 100, shift: 200, opacity: 0.4}
@@ -52,6 +56,7 @@
 	this.syncTextRotationControl();
 	this.syncTextFormatControls();
 	this.syncShapeControls();
+	this.syncGradientFillControls();
 
 	this.addCoordDom(container);
 	if (this.settings.showGrid) this.setGridVisible(true);
@@ -79,6 +84,7 @@
 	this.shapePoints = null;
 	this.shapeTouchTime = null;
 	this.shapeTouchScreen = null;
+	this.gradientState = null;
 	this.touchGesture = null;
 	this.suppressTouchUntilAllUp = false;
 
@@ -130,6 +136,9 @@ Paint.prototype.IMAGE_IMPORT_MAX_IMAGE_CHARS = 4000000;
 Paint.prototype.IMAGE_IMPORT_INITIAL_SIZE = 256;
 Paint.prototype.MAX_SHAPE_POINTS = 2000;
 Paint.prototype.MAX_SHAPE_PIXELS = 4000000;
+Paint.prototype.MAX_GRADIENT_PIXELS = 4000000;
+Paint.prototype.MAX_GRADIENT_STOPS = 8;
+Paint.prototype.FILL_TOLERANCE_MAX = 100;
 
 Paint.prototype.defaultSettings = {
 	maxSize: 100,
@@ -141,6 +150,10 @@ Paint.prototype.defaultSettings = {
 	textItalic: false,
 	shapeKind: "rectangle",
 	shapeMode: "both",
+	gradientKind: "linear",
+	gradientStyle: "fade-out",
+	fillTolerance: 0,
+	fillContiguous: true,
 	showGrid: false,
 	gridSize: 50,
 	gridColor: "rgba(0, 0, 0, 0.25)",
@@ -600,6 +613,221 @@ Paint.prototype.setShapeMode = function setShapeMode (value) {
 		shapeMode: this.shapeMode
 	});
 	return this.shapeMode;
+};
+
+Paint.prototype.normalizeGradientKind = function normalizeGradientKind (value) {
+	return value === "radial" ? "radial" : "linear";
+};
+
+Paint.prototype.normalizeGradientStyle = function normalizeGradientStyle (value) {
+	if (value === "fade-in" || value === "fade-in-out") return value;
+	return "fade-out";
+};
+
+Paint.prototype.normalizeFillTolerance = function normalizeFillTolerance (value) {
+	var tolerance = Number(value);
+	if (!isFinite(tolerance)) return 0;
+	if (tolerance < 0) tolerance = 0;
+	if (tolerance > this.FILL_TOLERANCE_MAX) tolerance = this.FILL_TOLERANCE_MAX;
+	return Math.round(tolerance);
+};
+
+Paint.prototype.syncGradientFillControls = function syncGradientFillControls () {
+	var controls = this.controls && this.controls.byName;
+	if (!controls) return;
+	var gradientKindControl = controls["gradient-kind"];
+	if (gradientKindControl && gradientKindControl.input) gradientKindControl.input.value = this.gradientKind;
+	var gradientStyleControl = controls["gradient-style"];
+	if (gradientStyleControl && gradientStyleControl.input) gradientStyleControl.input.value = this.gradientStyle;
+	var toleranceControl = controls["fill-tolerance"];
+	if (toleranceControl && toleranceControl.input) toleranceControl.input.value = this.fillTolerance;
+	var contiguousControl = controls["fill-contiguous"];
+	if (contiguousControl && contiguousControl.input) contiguousControl.input.value = this.fillContiguous ? "contiguous" : "all";
+};
+
+Paint.prototype.setGradientKind = function setGradientKind (value) {
+	this.gradientKind = this.normalizeGradientKind(value);
+	this.settings.gradientKind = this.gradientKind;
+	this.cancelGradientTool();
+	this.syncGradientFillControls();
+	this.dispatchEvent({ type: "gradientchange", gradientKind: this.gradientKind });
+	return this.gradientKind;
+};
+
+Paint.prototype.setGradientStyle = function setGradientStyle (value) {
+	this.gradientStyle = this.normalizeGradientStyle(value);
+	this.settings.gradientStyle = this.gradientStyle;
+	this.cancelGradientTool();
+	this.syncGradientFillControls();
+	this.dispatchEvent({ type: "gradientchange", gradientStyle: this.gradientStyle });
+	return this.gradientStyle;
+};
+
+Paint.prototype.setFillTolerance = function setFillTolerance (value) {
+	this.fillTolerance = this.normalizeFillTolerance(value);
+	this.settings.fillTolerance = this.fillTolerance;
+	this.syncGradientFillControls();
+	this.dispatchEvent({ type: "fillchange", tolerance: this.fillTolerance, contiguous: this.fillContiguous });
+	return this.fillTolerance;
+};
+
+Paint.prototype.setFillContiguous = function setFillContiguous (value) {
+	var contiguous = value === true || value === "contiguous" || value === "true" || value === 1 || value === "1";
+	this.fillContiguous = contiguous;
+	this.settings.fillContiguous = contiguous;
+	this.syncGradientFillControls();
+	this.dispatchEvent({ type: "fillchange", tolerance: this.fillTolerance, contiguous: this.fillContiguous });
+	return this.fillContiguous;
+};
+
+Paint.prototype.getGradientBounds = function getGradientBounds () {
+	var clip = this.getSelectionClip();
+	if (clip) return { x: clip.x, y: clip.y, width: clip.width, height: clip.height };
+	var view = this.local;
+	var canvas = this.effectsCanvas;
+	var canvasWidth = canvas && canvas.width ? canvas.width : 800;
+	var canvasHeight = canvas && canvas.height ? canvas.height : 600;
+	var zoom = view.zoom || 1;
+	var worldWidth = Math.max(1, Math.ceil(canvasWidth / zoom));
+	var worldHeight = Math.max(1, Math.ceil(canvasHeight / zoom));
+	var x = Math.floor(view.leftTopX);
+	var y = Math.floor(view.leftTopY);
+	var maxPixels = this.MAX_GRADIENT_PIXELS || 4000000;
+	if (worldWidth * worldHeight > maxPixels) {
+		var scale = Math.sqrt(maxPixels / (worldWidth * worldHeight));
+		var cappedWidth = Math.max(1, Math.floor(worldWidth * scale));
+		var cappedHeight = Math.max(1, Math.floor(worldHeight * scale));
+		while (cappedWidth * cappedHeight > maxPixels) {
+			if (cappedWidth >= cappedHeight) cappedWidth--;
+			else cappedHeight--;
+		}
+		x = Math.floor(view.leftTopX + (canvasWidth / zoom - cappedWidth) / 2);
+		y = Math.floor(view.leftTopY + (canvasHeight / zoom - cappedHeight) / 2);
+		worldWidth = cappedWidth;
+		worldHeight = cappedHeight;
+	}
+	return { x: x, y: y, width: worldWidth, height: worldHeight };
+};
+
+Paint.prototype.getGradientStops = function getGradientStops () {
+	var color = this.current_color;
+	if (color && color.type === "gradient" && Array.isArray(color)) {
+		var stops = [];
+		for (var k = 0; k < color.length && stops.length < (this.MAX_GRADIENT_STOPS || 8); k++) {
+			var stop = color[k];
+			if (!stop) continue;
+			var offset = Number(stop.pos);
+			if (!isFinite(offset)) offset = 0;
+			offset = Math.max(0, Math.min(1, offset));
+			var stopColor = stop.color;
+			var stopColorString = stopColor && typeof stopColor.toRgbString === "function"
+				? stopColor.toRgbString()
+				: tinycolor(stopColor || "#000000").toRgbString();
+			stops.push([offset, stopColorString]);
+		}
+		if (stops.length >= 2) {
+			stops.sort(function (a, b) { return a[0] - b[0]; });
+			return stops;
+		}
+	}
+	var base = color && typeof color.toRgbString === "function" ? color : tinycolor(color || "#000000");
+	var opaque = base.toRgbString();
+	var transparent = base.setAlpha ? base.setAlpha(0).toRgbString() : "rgba(0,0,0,0)";
+	if (this.gradientStyle === "fade-in") return [[0, transparent], [1, opaque]];
+	if (this.gradientStyle === "fade-in-out") return [[0, transparent], [0.5, opaque], [1, transparent]];
+	return [[0, opaque], [1, transparent]];
+};
+
+Paint.prototype.drawGradientOnContext = function drawGradientOnContext (context, drawing, view) {
+	if (!context || !drawing || !drawing.bounds || !Array.isArray(drawing.stops) || drawing.stops.length < 2) return false;
+	var left = view ? view.leftTopX : 0;
+	var top = view ? view.leftTopY : 0;
+	var zoom = view ? view.zoom : 1;
+	function sx(x) { return (x - left) * zoom; }
+	function sy(y) { return (y - top) * zoom; }
+	var x1 = sx(drawing.x1), y1 = sy(drawing.y1), x2 = sx(drawing.x2), y2 = sy(drawing.y2);
+	var gradient;
+	if (drawing.gradient === "radial") {
+		var radius = Math.sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1));
+		if (!(radius > 0)) return false;
+		gradient = context.createRadialGradient(x1, y1, 0, x1, y1, radius);
+	} else {
+		if (x1 === x2 && y1 === y2) return false;
+		gradient = context.createLinearGradient(x1, y1, x2, y2);
+	}
+	for (var k = 0; k < drawing.stops.length; k++) {
+		var stop = drawing.stops[k];
+		if (!Array.isArray(stop) || stop.length < 2) continue;
+		var offset = Number(stop[0]);
+		if (!isFinite(offset)) offset = 0;
+		offset = Math.max(0, Math.min(1, offset));
+		var color = stop[1];
+		var colorString = color && typeof color.toRgbString === "function"
+			? color.toRgbString()
+			: tinycolor(color || "#000000").toRgbString();
+		gradient.addColorStop(offset, colorString);
+	}
+	var bounds = drawing.bounds;
+	context.fillStyle = gradient;
+	context.fillRect(sx(bounds.x), sy(bounds.y), bounds.width * zoom, bounds.height * zoom);
+	return true;
+};
+
+Paint.prototype.cancelGradientTool = function cancelGradientTool () {
+	delete this.gradientState;
+	if (this.effectsCanvasCtx && this.effectsCanvas) {
+		this.effectsCanvasCtx.clearRect(0, 0, this.effectsCanvas.width, this.effectsCanvas.height);
+	}
+};
+
+Paint.prototype.finishGradientTool = function finishGradientTool () {
+	if (!this.gradientState) return false;
+	var start = this.gradientState.startWorld;
+	var end = this.gradientState.currentWorld;
+	var dx = end[0] - start[0], dy = end[1] - start[1];
+	if (!(dx * dx + dy * dy > 0)) {
+		this.cancelGradientTool();
+		return false;
+	}
+	var bounds = this.getGradientBounds();
+	var drawing = {
+		type: "gradient",
+		gradient: this.gradientKind,
+		x1: start[0],
+		y1: start[1],
+		x2: end[0],
+		y2: end[1],
+		bounds: { x: bounds.x, y: bounds.y, width: bounds.width, height: bounds.height },
+		stops: this.getGradientStops(),
+		size: 0
+	};
+	var selectionClip = this.getSelectionClip();
+	if (selectionClip) drawing.clip = selectionClip;
+	this.cancelGradientTool();
+	if (!this.isActiveLayerVisible()) return false;
+	if (drawing.bounds.width <= 0 || drawing.bounds.height <= 0 ||
+	    drawing.bounds.width * drawing.bounds.height > (this.MAX_GRADIENT_PIXELS || 4000000)) {
+		this.dispatchEvent({ type: "gradienterror", message: "This gradient is too large." });
+		return false;
+	}
+	this.addUserDrawing(drawing);
+	return true;
+};
+
+Paint.prototype.getFillToleranceValue = function getFillToleranceValue (tolerance) {
+	var value = tolerance === undefined || tolerance === null ? this.fillTolerance : tolerance;
+	value = this.normalizeFillTolerance(value);
+	return Math.round(value * 255 / this.FILL_TOLERANCE_MAX);
+};
+
+Paint.prototype.pixelsMatchFill = function pixelsMatchFill (a, b, toleranceValue) {
+	if (a === b) return true;
+	if (!toleranceValue) return false;
+	var dr = Math.abs(((a >>> 24) & 255) - ((b >>> 24) & 255));
+	var dg = Math.abs(((a >>> 16) & 255) - ((b >>> 16) & 255));
+	var db = Math.abs(((a >>> 8) & 255) - ((b >>> 8) & 255));
+	var da = Math.abs((a & 255) - (b & 255));
+	return Math.max(dr, dg, db, da) <= toleranceValue;
 };
 
 Paint.prototype.getShapeWorldPoint = function getShapeWorldPoint (scaledCoords) {
@@ -1360,7 +1588,7 @@ Paint.prototype.forEachTiledCanvas = function forEachTiledCanvas (callback) {
 };
 
 Paint.prototype.isDrawingTool = function isDrawingTool (tool) {
-	return tool === "brush" || tool === "pressure" || tool === "eraser" || tool === "blend" || tool === "spray" || tool === "fill" || tool === "line" || tool === "shape" || tool === "curve" || tool === "block" || tool === "text" ||
+	return tool === "brush" || tool === "pressure" || tool === "eraser" || tool === "blend" || tool === "spray" || tool === "fill" || tool === "gradient" || tool === "line" || tool === "shape" || tool === "curve" || tool === "block" || tool === "text" ||
 		tool === "stamp_ok" || tool === "stamp_up" || tool === "stamp_down" || tool === "stamp_smile";
 };
 
@@ -1518,6 +1746,7 @@ Paint.prototype.clear = function clear () {
 	if (this.imagePlacement) this.cancelImagePlacement();
 	if (this.curvePoints) this.cancelCurveTool();
 	if (this.shapeState || this.shapePoints) this.cancelShapeTool();
+	if (this.gradientState) this.cancelGradientTool();
 	if (this.sprayState) {
 		clearInterval(this.sprayState.timer);
 		delete this.sprayState;
@@ -1806,6 +2035,12 @@ Paint.prototype.keydown = function keydown (event) {
 					return;
 				}
 			}
+		}
+
+		if (this.current_tool === "gradient" && this.gradientState && key == 27) {
+			this.cancelGradientTool();
+			event.preventDefault();
+			return;
 		}
 
 		if (this.selection && !this.selectionCreate && !this.selectionTransform &&
@@ -2947,9 +3182,11 @@ Paint.prototype.buildFillRects = function buildFillRects (runsByRow, maxRects) {
 	};
 };
 
-Paint.prototype.computeLimitedFill = function computeLimitedFill (layerState, startX, startY, clip) {
+Paint.prototype.computeLimitedFill = function computeLimitedFill (layerState, startX, startY, clip, toleranceValue) {
 	var maxPixels = this.FILL_MAX_PIXELS;
 	var maxRects = this.FILL_MAX_RECTS;
+	var paint = this;
+	toleranceValue = toleranceValue || 0;
 
 	var side = Math.ceil(Math.sqrt(maxPixels));
 	if (side * side < maxPixels) side++;
@@ -2984,7 +3221,7 @@ Paint.prototype.computeLimitedFill = function computeLimitedFill (layerState, st
 		if (lx < 0 || ly < 0 || lx >= width || ly >= height) return;
 		var idx = ly * width + lx;
 		if (visited[idx]) return;
-		if (getPixel(minX + lx, minY + ly) !== targetColor) {
+		if (!paint.pixelsMatchFill(getPixel(minX + lx, minY + ly), targetColor, toleranceValue)) {
 			visited[idx] = 2;
 			return;
 		}
@@ -3030,9 +3267,68 @@ Paint.prototype.computeLimitedFill = function computeLimitedFill (layerState, st
 	return built;
 };
 
-Paint.prototype.computeFill = function computeFill (layerState, startX, startY, clip) {
+Paint.prototype.computeNonContiguousFill = function computeNonContiguousFill (layerState, startX, startY, clip, toleranceValue) {
+	var paint = this;
+	var maxPixels = this.FILL_MAX_PIXELS;
+	var maxRects = this.FILL_MAX_RECTS;
+	var minX, minY, maxX, maxY;
+	var boundedByViewport = !clip;
+	if (clip) {
+		minX = clip.x;
+		minY = clip.y;
+		maxX = clip.x + clip.width - 1;
+		maxY = clip.y + clip.height - 1;
+	} else {
+		var side = Math.ceil(Math.sqrt(maxPixels));
+		if (side * side < maxPixels) side++;
+		minX = startX - Math.floor(side / 2);
+		minY = startY - Math.floor(side / 2);
+		maxX = minX + side - 1;
+		maxY = minY + side - 1;
+	}
+	var getPixel = this.createLayerFillReader(layerState, { minX: minX, minY: minY, maxX: maxX, maxY: maxY });
+	var targetColor = getPixel(startX, startY);
+	var targetAlpha = targetColor & 255;
+	var runsByRow = {};
+	var pixelCount = 0;
+	var hitLimit = false;
+
+	for (var y = minY; y <= maxY && !hitLimit; y++) {
+		var runStart = null;
+		for (var x = minX; x <= maxX; x++) {
+			var matches = paint.pixelsMatchFill(getPixel(x, y), targetColor, toleranceValue);
+			if (matches) {
+				if (runStart === null) runStart = x;
+				pixelCount++;
+				if (pixelCount >= maxPixels) {
+					hitLimit = true;
+					(runsByRow[y] = runsByRow[y] || []).push([runStart, x]);
+					runStart = null;
+					break;
+				}
+			} else if (runStart !== null) {
+				(runsByRow[y] = runsByRow[y] || []).push([runStart, x - 1]);
+				runStart = null;
+			}
+		}
+		if (runStart !== null) (runsByRow[y] = runsByRow[y] || []).push([runStart, maxX]);
+	}
+
+	var built = this.buildFillRects(runsByRow, maxRects);
+	if (built.error) return built;
+	built.pixelCount = pixelCount;
+	built.targetColor = targetColor;
+	built.behind = targetAlpha === 0;
+	built.truncated = boundedByViewport || hitLimit;
+	return built;
+};
+
+Paint.prototype.computeFill = function computeFill (layerState, startX, startY, clip, options) {
 	if (!layerState) return { error: "Fill is not available." };
 	clip = this.normalizeClipRect(clip);
+	options = options || {};
+	var toleranceValue = this.getFillToleranceValue(options.tolerance);
+	var contiguous = typeof options.contiguous === "boolean" ? options.contiguous : this.fillContiguous;
 	var clipMinX = clip ? clip.x : -Infinity;
 	var clipMinY = clip ? clip.y : -Infinity;
 	var clipMaxX = clip ? clip.x + clip.width - 1 : Infinity;
@@ -3040,6 +3336,7 @@ Paint.prototype.computeFill = function computeFill (layerState, startX, startY, 
 	if (clip && (startX < clipMinX || startX > clipMaxX || startY < clipMinY || startY > clipMaxY)) {
 		return { error: "The fill point is outside the selection." };
 	}
+	if (!contiguous) return this.computeNonContiguousFill(layerState, startX, startY, clip, toleranceValue);
 
 	var paint = this;
 	var maxPixels = this.FILL_MAX_PIXELS;
@@ -3050,9 +3347,12 @@ Paint.prototype.computeFill = function computeFill (layerState, startX, startY, 
 	var visitedRows = {};
 	var runsByRow = {};
 	var pixelCount = 0;
+	var matchesTarget = function matchesTarget(pixel) {
+		return paint.pixelsMatchFill(pixel, targetColor, toleranceValue);
+	};
 
 	function limitedFill() {
-		var result = paint.computeLimitedFill(layerState, startX, startY, clip);
+		var result = paint.computeLimitedFill(layerState, startX, startY, clip, toleranceValue);
 		if (!result.error) {
 			result.truncated = true;
 			result.behind = targetAlpha === 0;
@@ -3104,7 +3404,7 @@ Paint.prototype.computeFill = function computeFill (layerState, startX, startY, 
 		x2 = Math.min(x2, clipMaxX);
 		var x = x1;
 		while (x <= x2) {
-			if (getPixel(x, ny) !== targetColor) {
+			if (!matchesTarget(getPixel(x, ny))) {
 				x++;
 				continue;
 			}
@@ -3113,28 +3413,28 @@ Paint.prototype.computeFill = function computeFill (layerState, startX, startY, 
 				continue;
 			}
 			stack.push([x, ny]);
-			while (x <= x2 && getPixel(x, ny) === targetColor) x++;
+			while (x <= x2 && matchesTarget(getPixel(x, ny))) x++;
 		}
 	}
 
 	while (stack.length) {
 		var seed = stack.pop();
 		var sx = seed[0], sy = seed[1];
-		if (isVisited(sy, sx) || getPixel(sx, sy) !== targetColor) continue;
+		if (isVisited(sy, sx) || !matchesTarget(getPixel(sx, sy))) continue;
 
 		var x1 = sx, x2 = sx;
 		while (true) {
 			if (x2 - x1 + 1 > maxPixels) return limitedFill();
 			var nx = x1 - 1;
 			if (nx < clipMinX) break;
-			if (getPixel(nx, sy) === targetColor && !isVisited(sy, nx)) x1 = nx;
+			if (matchesTarget(getPixel(nx, sy)) && !isVisited(sy, nx)) x1 = nx;
 			else break;
 		}
 		while (true) {
 			if (x2 - x1 + 1 > maxPixels) return limitedFill();
 			var nx = x2 + 1;
 			if (nx > clipMaxX) break;
-			if (getPixel(nx, sy) === targetColor && !isVisited(sy, nx)) x2 = nx;
+			if (matchesTarget(getPixel(nx, sy)) && !isVisited(sy, nx)) x2 = nx;
 			else break;
 		}
 
@@ -3148,7 +3448,7 @@ Paint.prototype.computeFill = function computeFill (layerState, startX, startY, 
 		scanNeighbor(sy + 1, x1, x2);
 	}
 
-	if (targetAlpha === 0) {
+	if (targetAlpha === 0 && toleranceValue === 0) {
 		var fringeRows = {};
 		var fringeSeen = {};
 		var fringeQueue = [];
@@ -5713,6 +6013,7 @@ Paint.prototype.cancelActiveTouchInteraction = function cancelActiveTouchInterac
 	delete this.lastLinePoint;
 	if (this.curvePoints && typeof this.cancelCurveTool === "function") this.cancelCurveTool();
 	if ((this.shapeState || this.shapePoints) && typeof this.cancelShapeTool === "function") this.cancelShapeTool();
+	if (this.gradientState && typeof this.cancelGradientTool === "function") this.cancelGradientTool();
 	delete this.lastGrabCoords;
 	delete this.lastZoomPoint;
 	delete this.lastZoomPointDelta;
@@ -5798,7 +6099,8 @@ Paint.prototype.exectool = function exectool (event) {
 	if (event && typeof event === "object") {
 		var curveInProgress = this.current_tool === "curve" && this.curvePoints && this.curvePoints.length;
 		var shapeInProgress = this.current_tool === "shape" && (this.shapeState || (this.shapePoints && this.shapePoints.length));
-		if (!curveInProgress && !shapeInProgress && event.type === "mousedown" && event.button === 2 && !event.altKey) {
+		var gradientInProgress = this.current_tool === "gradient" && this.gradientState;
+		if (!curveInProgress && !shapeInProgress && !gradientInProgress && event.type === "mousedown" && event.button === 2 && !event.altKey) {
 			this.rightPicking = true;
 			this.rightPickSnapshot = null;
 			this.pickColorFromEvent(event);
@@ -6085,6 +6387,13 @@ Paint.prototype.createControlArray = function createControlArray () {
 		value: "fill",
 		action: this.changeTool.bind(this)
 	}, {
+		name: "gradient",
+		type: "button",
+		image: "images/icons/blend.svg",
+		title: "Change tool to gradient (drag to draw a linear or radial gradient)",
+		value: "gradient",
+		action: this.changeTool.bind(this)
+	}, {
 		name: "blend",
 		type: "button",
 		image: "images/icons/blend.svg",
@@ -6263,6 +6572,55 @@ Paint.prototype.createControlArray = function createControlArray () {
 		],
 		value: this.shapeMode,
 		action: this.setShapeMode.bind(this)
+	}, {
+		name: "gradient-kind",
+		type: "select",
+		text: "Gradient",
+		title: "Gradient type",
+		tool: "gradient",
+		options: [
+			{ value: "linear", label: "Linear" },
+			{ value: "radial", label: "Radial" }
+		],
+		value: this.gradientKind,
+		action: this.setGradientKind.bind(this)
+	}, {
+		name: "gradient-style",
+		type: "select",
+		text: "Fade",
+		title: "Gradient fade style",
+		tool: "gradient",
+		options: [
+			{ value: "fade-out", label: "Fade out" },
+			{ value: "fade-in", label: "Fade in" },
+			{ value: "fade-in-out", label: "Fade in + out" }
+		],
+		value: this.gradientStyle,
+		action: this.setGradientStyle.bind(this)
+	}, {
+		name: "fill-tolerance",
+		type: "integer",
+		classAppend: "fill-tolerance ",
+		range: true,
+		text: "Tolerance",
+		min: 0,
+		max: this.FILL_TOLERANCE_MAX,
+		value: this.fillTolerance,
+		tool: "fill",
+		title: "Fill color tolerance (%)",
+		action: this.setFillTolerance.bind(this)
+	}, {
+		name: "fill-contiguous",
+		type: "select",
+		text: "Fill",
+		title: "Fill contiguous area or all matching pixels",
+		tool: "fill",
+		options: [
+			{ value: "contiguous", label: "Contiguous" },
+			{ value: "all", label: "All matching" }
+		],
+		value: this.fillContiguous ? "contiguous" : "all",
+		action: this.setFillContiguous.bind(this)
 	}, {
 		name: "zoom-in",
 		type: "button",
@@ -7525,7 +7883,10 @@ Paint.prototype.tools = {
 		var worldX = Math.floor(layerState.background.leftTopX + scaledCoords[0] / layerState.background.zoom);
 		var worldY = Math.floor(layerState.background.leftTopY + scaledCoords[1] / layerState.background.zoom);
 		var selectionClip = paint.getSelectionClip();
-		var fill = paint.computeFill(layerState, worldX, worldY, selectionClip);
+		var fill = paint.computeFill(layerState, worldX, worldY, selectionClip, {
+			tolerance: paint.fillTolerance,
+			contiguous: paint.fillContiguous
+		});
 		if (fill.error) {
 			paint.dispatchEvent({ type: "fillerror", message: fill.error });
 			return;
@@ -7562,6 +7923,75 @@ Paint.prototype.tools = {
 			});
 		} else {
 			paint.applyFillDrawing(drawing, layerState);
+		}
+	},
+	gradient: function gradient (paint, event) {
+		if (event === "remove") {
+			paint.cancelGradientTool();
+			paint.effectsCanvas.style.cursor = "";
+			return;
+		}
+		if (event === "setup") {
+			paint.effectsCanvas.style.cursor = "crosshair";
+			return;
+		}
+		if (!event || typeof event !== "object") return;
+
+		var targetCoords = paint.getCoords(event);
+		var scaledCoords = paint.scaledCoords(targetCoords, event);
+		var worldPoint = paint.getShapeWorldPoint(scaledCoords);
+
+		if (event.type === "mousedown" && event.button === 2) {
+			paint.cancelGradientTool();
+			return;
+		}
+		if (event.type === "mousedown" && event.button !== 0) return;
+
+		function drawPreview() {
+			if (!paint.gradientState) return;
+			var ctx = paint.effectsCanvasCtx;
+			ctx.clearRect(0, 0, paint.effectsCanvas.width, paint.effectsCanvas.height);
+			var start = paint.gradientState.startWorld;
+			var end = paint.gradientState.currentWorld;
+			var dx = end[0] - start[0], dy = end[1] - start[1];
+			if (!(dx * dx + dy * dy > 0)) return;
+			var previewDrawing = {
+				type: "gradient",
+				gradient: paint.gradientKind,
+				x1: start[0],
+				y1: start[1],
+				x2: end[0],
+				y2: end[1],
+				bounds: paint.getGradientBounds(),
+				stops: paint.getGradientStops()
+			};
+			ctx.save();
+			var clip = paint.getSelectionClip();
+			if (clip) paint.applyScreenClip(ctx, clip);
+			paint.drawGradientOnContext(ctx, previewDrawing, {
+				leftTopX: paint.local.leftTopX,
+				leftTopY: paint.local.leftTopY,
+				zoom: paint.local.zoom
+			});
+			ctx.restore();
+		}
+
+		if (event.type === "mousedown" || event.type === "touchstart") {
+			paint.gradientState = {
+				startWorld: worldPoint,
+				currentWorld: worldPoint
+			};
+			drawPreview();
+			return;
+		}
+		if ((event.type === "mousemove" || event.type === "touchmove") && paint.gradientState) {
+			paint.gradientState.currentWorld = worldPoint;
+			drawPreview();
+			return;
+		}
+		if ((event.type === "mouseup" || event.type === "touchend") && paint.gradientState) {
+			paint.gradientState.currentWorld = worldPoint;
+			paint.finishGradientTool();
 		}
 	},
 	picker: function picker (paint, event) {
@@ -7932,6 +8362,28 @@ Paint.prototype.drawFunctions = {
 			} else {
 				tiledCanvas.drawingRegion(drawing.x, drawing.y - drawing.size, drawing.x + textWidth, drawing.y, drawing.size);
 			}
+			tiledCanvas.executeNoRedraw();
+		}
+	},
+	gradient: function (context, drawing, tiledCanvas) {
+		if (!drawing || !drawing.bounds || !Array.isArray(drawing.stops) || drawing.stops.length < 2) return;
+		if (drawing.gradient !== "linear" && drawing.gradient !== "radial") return;
+		var bounds = drawing.bounds;
+		if (!bounds || typeof bounds.x !== "number" || typeof bounds.y !== "number" ||
+		    typeof bounds.width !== "number" || typeof bounds.height !== "number" ||
+		    !isFinite(bounds.x) || !isFinite(bounds.y) || !isFinite(bounds.width) || !isFinite(bounds.height) ||
+		    bounds.width <= 0 || bounds.height <= 0) return;
+		if (typeof drawing.x1 !== "number" || typeof drawing.y1 !== "number" ||
+		    typeof drawing.x2 !== "number" || typeof drawing.y2 !== "number" ||
+		    !isFinite(drawing.x1) || !isFinite(drawing.y1) || !isFinite(drawing.x2) || !isFinite(drawing.y2)) return;
+
+		context.save();
+		if (drawing.clip) this.applyWorldClip(context, drawing.clip);
+		var drew = this.drawGradientOnContext(context, drawing, null);
+		context.restore();
+
+		if (drew && tiledCanvas) {
+			tiledCanvas.drawingRegion(bounds.x, bounds.y, bounds.x + bounds.width, bounds.y + bounds.height, 0);
 			tiledCanvas.executeNoRedraw();
 		}
 	},
