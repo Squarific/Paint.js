@@ -1444,6 +1444,14 @@ Paint.prototype.createLayerState = function createLayerState (def) {
 		baseSnapshots: {},
 		canvases: [backgroundC, publicC, localC]
 	};
+	if (this.overviewLevel > 0) {
+		var layerTiledCanvases = [state.background, state.public, state.local];
+		for (var tiledIndex = 0; tiledIndex < layerTiledCanvases.length; tiledIndex++) {
+			var layerTiled = layerTiledCanvases[tiledIndex];
+			if (typeof layerTiled.setRenderPaused === "function") layerTiled.setRenderPaused(true);
+			else layerTiled.renderPaused = true;
+		}
+	}
 
 	state.public.requestUserChunk = function requestPublicUserChunk (cx, cy, callback) {
 		// We actually dont have background chunks, but we have to make sure
@@ -1481,8 +1489,10 @@ Paint.prototype.createLayerState = function createLayerState (def) {
 };
 
 Paint.prototype.setLayerCanvasVisibility = function setLayerCanvasVisibility (state, visible) {
+	if (!state || !Array.isArray(state.canvases)) return;
+	var effectiveVisible = !!visible && !(this.overviewLevel > 0) && !this.hiddenLayers[state.id];
 	for (var k = 0; k < state.canvases.length; k++) {
-		state.canvases[k].style.visibility = visible ? "" : "hidden";
+		state.canvases[k].style.visibility = effectiveVisible ? "" : "hidden";
 	}
 };
 
@@ -7208,6 +7218,7 @@ Paint.prototype.isOverviewActive = function isOverviewActive () {
 Paint.prototype.updateChunkLoadingState = function updateChunkLoadingState (zoomFactor, leftTopX, leftTopY) {
 	var level = this.getOverviewLevel(zoomFactor);
 	this.overviewLevel = level;
+	var suspendRender = level > 0;
 	var count = this.getVisibleChunkCount(zoomFactor, leftTopX, leftTopY);
 	var limit = typeof this.MAX_VISIBLE_CHUNKS_TO_LOAD === "number" ? this.MAX_VISIBLE_CHUNKS_TO_LOAD : 1200;
 	var paused = level > 0 || count > limit;
@@ -7215,9 +7226,18 @@ Paint.prototype.updateChunkLoadingState = function updateChunkLoadingState (zoom
 	for (var k = 0; k < this.layerOrder.length; k++) {
 		var state = this.layerStates[this.layerOrder[k]];
 		if (!state) continue;
-		if (state.background) state.background.chunkLoadingPaused = paused;
-		if (state.public) state.public.chunkLoadingPaused = paused;
-		if (state.local) state.local.chunkLoadingPaused = paused;
+		var tiledCanvases = [state.background, state.public, state.local];
+		for (var t = 0; t < tiledCanvases.length; t++) {
+			var tiled = tiledCanvases[t];
+			if (!tiled) continue;
+			tiled.chunkLoadingPaused = paused;
+			if (typeof tiled.setRenderPaused === "function") tiled.setRenderPaused(suspendRender);
+			else tiled.renderPaused = suspendRender;
+		}
+		// The overview overlay fully represents the canvas while zoomed out.
+		// Hide base canvases (and suspend their redraw loops) so panning/zooming
+		// does not redraw and composite every visible base chunk.
+		this.setLayerCanvasVisibility(state, !this.hiddenLayers[state.id]);
 	}
 	return paused;
 };

@@ -10,6 +10,7 @@ function TiledCanvas (canvas, settings) {
     this.chunks = {};
     // this.chunks[chunkX][chunkY] is a context or 'empty'
     this.chunkLoadingPaused = false;
+    this.renderPaused = false;
 
     this.settings = this.normalizeDefaults(settings, this.defaultSettings);
     this.contextQueue = [];
@@ -55,7 +56,23 @@ TiledCanvas.prototype.normalizeDefaults = function normalizeDefaults (target, de
 // Function that schedules one redraw, if you call this twice
 // within the same frame, or twice before a redraw is done, only one redraw
 // will actually be executed
+TiledCanvas.prototype.setRenderPaused = function setRenderPaused (paused) {
+	this.renderPaused = !!paused;
+	if (this.renderPaused) {
+		if (this._redrawTimeout) {
+			cancelAnimationFrame(this._redrawTimeout);
+			delete this._redrawTimeout;
+		}
+		if (this.breakDrawingRequest) {
+			cancelAnimationFrame(this.breakDrawingRequest);
+			delete this.breakDrawingRequest;
+		}
+		this.breakDrawing = false;
+	}
+};
+
 TiledCanvas.prototype.redrawOnce = function redrawOnce () {
+    if (this.renderPaused) return;
     if (!this._redrawTimeout)
         this._redrawTimeout = requestAnimationFrame(this.redraw.bind(this, false));
 };
@@ -66,6 +83,14 @@ TiledCanvas.prototype.redrawOnce = function redrawOnce () {
 TiledCanvas.prototype.redraw = function redraw () {
 	cancelAnimationFrame(this._redrawTimeout);
 	delete this._redrawTimeout;
+	if (this.renderPaused) {
+		this.breakDrawing = false;
+		if (this.breakDrawingRequest) {
+			cancelAnimationFrame(this.breakDrawingRequest);
+			delete this.breakDrawingRequest;
+		}
+		return;
+	}
 	
 	// If we are still drawing the last frame, wait for it to finish
 	if (this.breakDrawing || this.breakDrawingRequest) {
@@ -122,6 +147,10 @@ TiledCanvas.prototype.breakDrawInit = function breakDrawInit (chunkX, chunkY, st
 TiledCanvas.prototype.breakDraw = function breakDraw (chunkX, chunkY, startChunkY, endChunkX, endChunkY) {
 	cancelAnimationFrame(this.breakDrawingRequest);
 	delete this.breakDrawingRequest;
+	if (this.renderPaused) {
+		this.breakDrawing = false;
+		return;
+	}
 
 	// If we are breakdrawing already, and our params mismacht, abort and just redraw
 	if (this.breakDrawing && (
