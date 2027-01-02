@@ -100,14 +100,18 @@ Controls.prototype.constructors.button = function createButton (control) {
 	if (control.text)
 		input.appendChild(document.createTextNode(control.text));
 
+	var accessibleName = control.alt || control.title || control.text || control.name || "";
+
 	if (control.image) {
 		var img = input.appendChild(document.createElement("img"));
 		img.src = control.image;
-		img.alt = control.alt;
+		img.alt = accessibleName;
 	}
 
 	if (control.title)
 		input.title = control.title;
+	if (accessibleName)
+		input.setAttribute("aria-label", accessibleName);
 
 	if (control.data)
 		for (var datakey in control.data)
@@ -141,6 +145,8 @@ Controls.prototype.constructors.integer = function createIntegerInput (control) 
 
 	if (control.title)
 		input.title = control.title;
+	if (control.title || control.text)
+		input.setAttribute("aria-label", control.title || control.text);
 
 	if (control.max)
 		input.max = control.max;
@@ -161,9 +167,15 @@ Controls.prototype.constructors.integer = function createIntegerInput (control) 
 		control.action(input.value, true);
 	});
 
+	var valueLabel = control.text || control.title || control.name || "value";
+	var decreaseLabel = control.decreaseTitle || ("Decrease " + valueLabel);
+	var increaseLabel = control.increaseTitle || ("Increase " + valueLabel);
+
 	// Create the minus button
 	var minusButton = container.appendChild(this.button({
 		text: "-",
+		title: decreaseLabel,
+		alt: decreaseLabel,
 		action: function () {
 			var max = parseInt(input.max || Infinity);
 			var nextValue = parseInt(input.value) - 1;
@@ -178,6 +190,8 @@ Controls.prototype.constructors.integer = function createIntegerInput (control) 
 	// Create a plus button
 	container.appendChild(this.button({
 		text: "+",
+		title: increaseLabel,
+		alt: increaseLabel,
 		action: function () {
 			var max = parseInt(input.max || Infinity);
 			var nextValue = parseInt(input.value) + 1;
