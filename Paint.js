@@ -135,10 +135,10 @@ Paint.prototype.MAX_ZOOM = 10;
 Paint.prototype.CUSTOM_BRUSH_GRID_SIZE = 7;
 Paint.prototype.CUSTOM_BRUSH_MAX_DABS = 20000;
 Paint.prototype.CUSTOM_BRUSH_MAX_CELLS = 60000;
-Paint.prototype.DEEP_ZOOM_THRESHOLD = 0.1;
-Paint.prototype.MIN_DRAW_ZOOM = 0.1;
 Paint.prototype.MAX_VISIBLE_CHUNKS_TO_LOAD = 1200;
 Paint.prototype.OVERVIEW_BASE_ZOOM = 0.25;
+Paint.prototype.DEEP_ZOOM_THRESHOLD = Paint.prototype.OVERVIEW_BASE_ZOOM / Math.SQRT2;
+Paint.prototype.MIN_DRAW_ZOOM = Paint.prototype.DEEP_ZOOM_THRESHOLD;
 Paint.prototype.MAX_OVERVIEW_LEVEL = 11;
 Paint.prototype.MIN_PATH_WIDTH = 1.001;
 Paint.prototype.FILL_MAX_PIXELS = 500000;
@@ -7199,8 +7199,13 @@ Paint.prototype.getVisibleChunkCount = function getVisibleChunkCount (zoomFactor
 };
 
 Paint.prototype.isDeepZoomDrawingDisabled = function isDeepZoomDrawingDisabled () {
-	var minZoom = typeof this.MIN_DRAW_ZOOM === "number" ? this.MIN_DRAW_ZOOM : 0.1;
-	return !!(this.public && typeof this.public.zoom === "number" && this.public.zoom < minZoom - 1e-9);
+	if (!this.public || typeof this.public.zoom !== "number") return false;
+	var zoom = this.public.zoom;
+	// Overview tiles replace the live canvases, so block drawing as soon as
+	// they are visible even if the numeric threshold check is borderline.
+	if (typeof this.getOverviewLevel === "function" && this.getOverviewLevel(zoom) > 0) return true;
+	var minZoom = typeof this.MIN_DRAW_ZOOM === "number" ? this.MIN_DRAW_ZOOM : (0.25 / Math.SQRT2);
+	return zoom < minZoom - 1e-9;
 };
 
 Paint.prototype.getOverviewLevel = function getOverviewLevel (zoomFactor) {
@@ -7210,7 +7215,7 @@ Paint.prototype.getOverviewLevel = function getOverviewLevel (zoomFactor) {
 	var base = typeof this.OVERVIEW_BASE_ZOOM === "number" ? this.OVERVIEW_BASE_ZOOM : 0.25;
 	var maxLevel = typeof this.MAX_OVERVIEW_LEVEL === "number" ? this.MAX_OVERVIEW_LEVEL : 11;
 	if (!(zoom > 0) || !isFinite(zoom)) return 0;
-	var level = Math.round(Math.log(base / zoom) / Math.LN2);
+	var level = Math.round(Math.log(base / zoom) / Math.LN2 - 1e-9);
 	if (!isFinite(level) || level <= 0) return 0;
 	if (level > maxLevel) return maxLevel;
 	return level;
