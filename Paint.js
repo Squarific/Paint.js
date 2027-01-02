@@ -134,6 +134,7 @@ Paint.prototype.MIN_ZOOM = 0.0001;
 Paint.prototype.MAX_ZOOM = 10;
 Paint.prototype.CUSTOM_BRUSH_GRID_SIZE = 7;
 Paint.prototype.CUSTOM_BRUSH_MAX_DABS = 20000;
+Paint.prototype.CUSTOM_BRUSH_MAX_CELLS = 60000;
 Paint.prototype.DEEP_ZOOM_THRESHOLD = 0.1;
 Paint.prototype.MIN_DRAW_ZOOM = 0.1;
 Paint.prototype.MAX_VISIBLE_CHUNKS_TO_LOAD = 1200;
@@ -5480,10 +5481,13 @@ Paint.prototype.setCustomBrush = function setCustomBrush (pattern) {
 	return normalized;
 };
 
-Paint.prototype.getCustomBrushDabs = function getCustomBrushDabs (renderPoints) {
+Paint.prototype.getCustomBrushDabs = function getCustomBrushDabs (renderPoints, cellCount) {
 	var dabs = [];
 	if (!Array.isArray(renderPoints) || !renderPoints.length) return dabs;
-	var maxDabs = this.CUSTOM_BRUSH_MAX_DABS || 20000;
+	var cells = Math.max(1, Math.floor(Number(cellCount) || 1));
+	var maxDabs = Math.min(this.CUSTOM_BRUSH_MAX_DABS || 20000,
+		Math.floor((this.CUSTOM_BRUSH_MAX_CELLS || 60000) / cells));
+	if (!(maxDabs >= 1)) maxDabs = 1;
 
 	function addDab(x, y, width) {
 		if (dabs.length >= maxDabs) return false;
@@ -5548,6 +5552,7 @@ Paint.prototype.drawCustomBrushPath = function drawCustomBrushPath (ctx, path, t
 	var cells = this.decodeBrushPattern(path && path.brush);
 	if (!cells || !cells.length) return false;
 	var renderPoints = [];
+	var brushUsesPressure = this.hasPressurePoints(path);
 	for (var k = 0; k < path.points.length; k++) {
 		var point = path.points[k];
 		if (!point || typeof point[0] !== "number" || typeof point[1] !== "number") continue;
@@ -5555,12 +5560,12 @@ Paint.prototype.drawCustomBrushPath = function drawCustomBrushPath (ctx, path, t
 		renderPoints.push({
 			x: transformed[0],
 			y: transformed[1],
-			width: Math.max(1, (this.hasPressurePoints(path) ? this.getPressurePointWidth(path, point) : path.size) * widthScale)
+			width: Math.max(1, (brushUsesPressure ? this.getPressurePointWidth(path, point) : path.size) * widthScale)
 		});
 	}
 	if (!renderPoints.length) return false;
 
-	var dabs = this.getCustomBrushDabs(renderPoints);
+	var dabs = this.getCustomBrushDabs(renderPoints, cells.length);
 	if (!dabs.length) return false;
 
 	ctx.fillStyle = path.erase ? "#000000" : this.getPathColorString(path);
