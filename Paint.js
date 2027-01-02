@@ -18,6 +18,7 @@
 	this.gradientStyle = this.normalizeGradientStyle(this.settings.gradientStyle);
 	this.fillTolerance = this.normalizeFillTolerance(this.settings.fillTolerance);
 	this.fillContiguous = this.settings.fillContiguous !== false;
+	this.customBrush = this.normalizeBrushPattern(this.settings.customBrush);
 	this.symmetryMode = this.normalizeSymmetryMode(this.settings.symmetryMode);
 	this.symmetryFolds = this.normalizeSymmetryFolds(this.settings.symmetryFolds);
 	this.symmetryCenter = this.normalizeSymmetryCenter(this.settings.symmetryCenter);
@@ -131,6 +132,8 @@ Paint.prototype.FIX_CANVAS_PIXEL_SIZE = 0;
 Paint.prototype.PATH_PRECISION = 1000;
 Paint.prototype.MIN_ZOOM = 0.0001;
 Paint.prototype.MAX_ZOOM = 10;
+Paint.prototype.CUSTOM_BRUSH_GRID_SIZE = 7;
+Paint.prototype.CUSTOM_BRUSH_MAX_DABS = 20000;
 Paint.prototype.DEEP_ZOOM_THRESHOLD = 0.1;
 Paint.prototype.MIN_DRAW_ZOOM = 0.1;
 Paint.prototype.MAX_VISIBLE_CHUNKS_TO_LOAD = 1200;
@@ -2540,7 +2543,8 @@ Paint.prototype.getPathRenderStyleKey = function getPathRenderStyleKey (path) {
 		path.captype || "",
 		path.erase ? "1" : "0",
 		colorKey,
-		clipKey
+		clipKey,
+		this.normalizeBrushPattern(path.brush) || ""
 	].join("|");
 };
 
@@ -2576,6 +2580,7 @@ Paint.prototype.canAppendPathIncrementally = function canAppendPathIncrementally
 	if (!path || path.erase || !path.points || !path.points.length) return false;
 	if (path.color && path.color.type === "gradient") return false;
 	if (path.captype && path.captype !== "round") return false;
+	if (this.normalizeBrushPattern(path.brush)) return false;
 	if (path.points[0].length > 2) return false;
 	try {
 		if (tinycolor(path.color).getAlpha() < 0.999) return false;
@@ -2736,6 +2741,14 @@ Paint.prototype.drawEraserPathOnContext = function drawEraserPathOnContext (ctx,
 	ctx.globalCompositeOperation = "destination-out";
 	ctx.fillStyle = "#000000";
 	ctx.strokeStyle = "#000000";
+
+	if (this.normalizeBrushPattern(path.brush)) {
+		this.drawCustomBrushPath(ctx, path, function (point) {
+			return [point[0], point[1] + this.FIX_CANVAS_PIXEL_SIZE];
+		}.bind(this), 1);
+		ctx.restore();
+		return;
+	}
 
 	if (path.points.length === 1) {
 		var point = path.points[0];
@@ -5422,6 +5435,143 @@ Paint.prototype.getPathColorString = function getPathColorString (path) {
 	return tinycolor(color || "#000000").toRgbString();
 };
 
+Paint.prototype.normalizeBrushPattern = function normalizeBrushPattern (pattern) {
+	if (typeof pattern !== "string") return null;
+	pattern = pattern.trim().toLowerCase();
+	if (!/^[0-9a-f]{14}$/.test(pattern)) return null;
+	var nonEmpty = false;
+	for (var k = 0; k < pattern.length; k += 2) {
+		if (parseInt(pattern.substr(k, 2), 16) !== 0) {
+			nonEmpty = true;
+			break;
+		}
+	}
+	return nonEmpty ? pattern : null;
+};
+
+Paint.prototype.decodeBrushPattern = function decodeBrushPattern (pattern) {
+	var normalized = this.normalizeBrushPattern(pattern);
+	if (!normalized) return null;
+	var size = this.CUSTOM_BRUSH_GRID_SIZE || 7;
+	var cells = [];
+	for (var row = 0; row < size; row++) {
+		var byte = parseInt(normalized.substr(row * 2, 2), 16);
+		for (var col = 0; col < size; col++) {
+			if (byte & (1 << (size - 1 - col))) cells.push([col, row]);
+		}
+	}
+	return cells;
+};
+
+Paint.prototype.setCustomBrush = function setCustomBrush (pattern) {
+	var normalized = this.normalizeBrushPattern(pattern);
+	this.customBrush = normalized;
+	this.dispatchEvent({ type: "custombrushchange", brush: normalized });
+	return normalized;
+};
+
+Paint.prototype.getCustomBrushDabs = function getCustomBrushDabs (renderPoints) {
+	var dabs = [];
+	if (!Array.isArray(renderPoints) || !renderPoints.length) return dabs;
+	var maxDabs = this.CUSTOM_BRUSH_MAX_DABS || 20000;
+
+	function addDab(x, y, width) {
+		if (dabs.length >= maxDabs) return false;
+		dabs.push({ x: x, y: y, width: width });
+		return true;
+	}
+
+	var first = renderPoints[0];
+	if (!first || !isFinite(first.x) || !isFinite(first.y) || !isFinite(first.width) || first.width <= 0) return dabs;
+	addDab(first.x, first.y, first.width);
+	if (dabs.length >= maxDabs) return dabs;
+
+	var since = 0;
+	for (var i = 1; i < renderPoints.length; i++) {
+		var p0 = renderPoints[i - 1];
+		var p1 = renderPoints[i];
+		if (!p1 || !isFinite(p1.x) || !isFinite(p1.y) || !isFinite(p1.width) || p1.width <= 0) continue;
+		var dx = p1.x - p0.x;
+		var dy = p1.y - p0.y;
+		var distance = Math.sqrt(dx * dx + dy * dy);
+		if (!(distance > 0.0001)) continue;
+
+		var step = Math.max(0.5, ((p0.width + p1.width) / 2) * 0.5);
+		var pos = 0;
+		while (dabs.length < maxDabs) {
+			var next = step - since;
+			if (next < 0) next = 0;
+			if (pos + next > distance) {
+				since += distance - pos;
+				break;
+			}
+			pos += next;
+			var t = pos / distance;
+			addDab(
+				p0.x + dx * t,
+				p0.y + dy * t,
+				p0.width + (p1.width - p0.width) * t
+			);
+			since = 0;
+			if (dabs.length >= maxDabs) break;
+			if (next === 0 && pos === 0) pos = 0;
+		}
+		if (dabs.length >= maxDabs) break;
+	}
+
+	if (dabs.length < maxDabs && renderPoints.length > 1) {
+		var lastPoint = renderPoints[renderPoints.length - 1];
+		var lastDab = dabs[dabs.length - 1];
+		if (lastPoint && lastDab && isFinite(lastPoint.x) && isFinite(lastPoint.y) &&
+			isFinite(lastPoint.width) && lastPoint.width > 0) {
+			var ldx = lastPoint.x - lastDab.x;
+			var ldy = lastPoint.y - lastDab.y;
+			if (Math.sqrt(ldx * ldx + ldy * ldy) > 0.0001) {
+				addDab(lastPoint.x, lastPoint.y, lastPoint.width);
+			}
+		}
+	}
+	return dabs;
+};
+
+Paint.prototype.drawCustomBrushPath = function drawCustomBrushPath (ctx, path, transformPoint, widthScale) {
+	var cells = this.decodeBrushPattern(path && path.brush);
+	if (!cells || !cells.length) return false;
+	var renderPoints = [];
+	for (var k = 0; k < path.points.length; k++) {
+		var point = path.points[k];
+		if (!point || typeof point[0] !== "number" || typeof point[1] !== "number") continue;
+		var transformed = transformPoint(point);
+		renderPoints.push({
+			x: transformed[0],
+			y: transformed[1],
+			width: Math.max(1, (this.hasPressurePoints(path) ? this.getPressurePointWidth(path, point) : path.size) * widthScale)
+		});
+	}
+	if (!renderPoints.length) return false;
+
+	var dabs = this.getCustomBrushDabs(renderPoints);
+	if (!dabs.length) return false;
+
+	ctx.fillStyle = path.erase ? "#000000" : this.getPathColorString(path);
+	var gridSize = this.CUSTOM_BRUSH_GRID_SIZE || 7;
+	for (var d = 0; d < dabs.length; d++) {
+		var dab = dabs[d];
+		var cellSize = dab.width / gridSize;
+		var startX = dab.x - dab.width / 2;
+		var startY = dab.y - dab.width / 2;
+		for (var c = 0; c < cells.length; c++) {
+			ctx.fillRect(
+				startX + cells[c][0] * cellSize,
+				startY + cells[c][1] * cellSize,
+				cellSize,
+				cellSize
+			);
+		}
+	}
+	return true;
+};
+
 Paint.prototype.drawPressurePath = function drawPressurePath (ctx, path, transformPoint, widthScale) {
 	if (!path || !path.points || !path.points.length) return;
 
@@ -5503,6 +5653,22 @@ Paint.prototype.drawPressurePath = function drawPressurePath (ctx, path, transfo
 };
 
 Paint.prototype.drawPathTiledCanvas = function drawPathTiledCanvas (path, ctx, tiledCanvas) {
+	if (this.normalizeBrushPattern(path.brush)) {
+		var customBounds = this.getPathBounds(path);
+		if (!customBounds) return;
+		ctx.save();
+		if (path.clip) this.applyWorldClip(ctx, path.clip);
+		if (path.erase) ctx.globalCompositeOperation = "destination-out";
+		this.drawCustomBrushPath(ctx, path, function (point) {
+			return [point[0], point[1] + this.FIX_CANVAS_PIXEL_SIZE];
+		}.bind(this), 1);
+		ctx.restore();
+		tiledCanvas.drawingRegion(customBounds.minX, customBounds.minY, customBounds.maxX, customBounds.maxY, path.size);
+		tiledCanvas.execute();
+		this.redrawFrames();
+		return;
+	}
+
 	if (this.hasPressurePoints(path)) {
 		var pressureBounds = this.getPathBounds(path);
 		if (!pressureBounds) return;
@@ -5606,6 +5772,20 @@ Paint.prototype.drawPath = function drawPath (path, ctx, tiledCanvas) {
 
 	if (tiledCanvas) {
 		this.drawPathTiledCanvas(path, ctx, tiledCanvas);
+		return;
+	}
+
+	if (this.normalizeBrushPattern(path.brush)) {
+		ctx.save();
+		if (path.clip) this.applyScreenClip(ctx, path.clip);
+		if (path.erase) ctx.globalCompositeOperation = "destination-out";
+		this.drawCustomBrushPath(ctx, path, function (point) {
+			return [
+				(point[0] - this.public.leftTopX) * this.public.zoom,
+				(point[1] - this.public.leftTopY) * this.public.zoom + this.FIX_CANVAS_PIXEL_SIZE
+			];
+		}.bind(this), this.public.zoom);
+		ctx.restore();
 		return;
 	}
 
@@ -5949,6 +6129,7 @@ Paint.prototype.addUserPath = function addUserPath (captype, erase) {
 		erase: erase
 	};
 	if (this.symmetryMode !== "off") path.symmetry = this.getActiveSymmetry();
+	if (this.customBrush) path.brush = this.customBrush;
 	var selectionClip = this.getSelectionClip();
 	if (selectionClip) path.clip = selectionClip;
 	this.localUserPaths.push(path);
